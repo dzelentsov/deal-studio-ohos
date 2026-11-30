@@ -68,9 +68,8 @@ export class CommitPolicy {
     return Number.isFinite(now) && now >= 0 && now - Math.max(lastCommit, dirtySince) >= this.checkpointMs
   }
 
-  backupDue(reason: StateSaveReason, commitsSinceBackup: number, lastBackupAt: number, now: number): boolean {
-    return (reason === 'IMMEDIATE' || reason === 'BACKGROUND' || reason === 'FINAL') &&
-      commitsSinceBackup + 1 >= this.backupEveryNCommits && now - lastBackupAt >= this.backupMinIntervalMs
+  backupEligible(reason: StateSaveReason): boolean {
+    return reason === 'IMMEDIATE' || reason === 'BACKGROUND' || reason === 'FINAL'
   }
 
   transient(result: CommitResult): boolean {

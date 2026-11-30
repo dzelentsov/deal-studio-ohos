@@ -599,7 +599,7 @@ console.log('PASS widget refinement: additive preservation, signature, catalogue
   }
   // Screen-removal approval is scoped to one request and exactly the ids shown, not all repair candidates.
   for (const choice of [0, 1, 'dismiss']) {
-    const p = fixture(base).page; p.runId = 1; p.screenRemovalAsked = false; p.allowedScreenRemovals = []
+    const p = (await fixture(base)).page; p.runId = 1; p.screenRemovalAsked = false; p.allowedScreenRemovals = []
     let dialogs = 0
     p.getUIContext = () => ({getPromptAction: () => ({async showDialog() {
       dialogs++; if (choice === 'dismiss') throw Error('dismissed'); return {index:choice}
@@ -614,7 +614,7 @@ console.log('PASS widget refinement: additive preservation, signature, catalogue
     await p.confirmScreenRemovals(['editor']); assert.equal(dialogs, 2, 'a new request may ask again')
   }
   {
-    const p = fixture(base).page; p.runId = 1; p.screenRemovalAsked = false; p.allowedScreenRemovals = []
+    const p = (await fixture(base)).page; p.runId = 1; p.screenRemovalAsked = false; p.allowedScreenRemovals = []
     p.getUIContext = () => ({getPromptAction: () => ({async showDialog() { p.runId++; return {index:1} }})})
     assert.deepEqual(await p.confirmScreenRemovals(['notes']), [], 'late approval cannot authorize a later request')
   }

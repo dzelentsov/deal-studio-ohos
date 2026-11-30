@@ -729,8 +729,11 @@ test('resume malformed or missing external state retains live state; no uncondit
     await p.actor.initialize(programs.basic, options())
     await p.actor.dispatch('change', number(2))
     await p.actor.dispatch('change', number(3), false)
-    if (value === null) disk.delete(stateFile())
-    else disk.set(stateFile(), value)
+    assert(disk.has(stateFile() + '.bak'))
+    if (value === null) {
+      disk.delete(stateFile())
+      disk.delete(stateFile() + '.bak')
+    } else disk.set(stateFile(), value)
     p.reset()
     await assert.rejects(p.actor.resume(), value === null ? /STATE_RECREATE_REQUIRED/ : /STATE_RELOAD_PENDING/)
     if (value === null) assert.equal(await p.actor.snapshot(), '')
@@ -1900,6 +1903,114 @@ test('recovery notification cancellation or disposal rejects activation and reta
   }
 })
 
+for (const failBackup of [false, true]) test('fresh real managers retain default backup cadence across short sessions and generation publications' +
+    (failBackup ? '; failed backup rename retries in a new session' : ''), async () => {
+  const key = 'short-sessions/version'
+  const file = stateFile(key), backup = file + '.bak'
+  const managers = new Set()
+  let revision = 0, generation = 0
+  async function openSession() {
+    const vm = new codec.VirtualMachine(codec.deserializeVbc2(programs.basic.vbc2), new UiHostEnvironment(), 5000000,
+      { now: () => now, deadlineMs: 1000 }, { journalMode: 'JOURNAL' })
+    const state = new StateManager({ appId: key, stamp: programs.basic.stamp, mode: 'LIVE_PERSISTENT',
+      stateMaxBytes: 100000, initialState: number(0), storage: store.createStateStorage(),
+      rollbackGuard: vm, now: () => now })
+    assert(!managers.has(state))
+    managers.add(state)
+    const oldBackup = disk.get(backup)
+    const oldBackupInode = worker.memory.nodes.get(backup)?.id
+    const oldBackupMtime = worker.memory.nodes.get(backup)?.mtime
+    const traceStart = worker.memory.trace.length
+    try {
+      const loaded = await state.load()
+      assert.equal(loaded.kind, revision === 0 ? 'ABSENT' : 'READY')
+      if (revision !== 0) {
+        assert.equal(loaded.header.revision, revision)
+        assert.equal(loaded.header.vmGeneration, generation)
+        assert.equal(stateOf(loaded.encodedState), revision)
+      }
+      const published = await state.publishGeneration()
+      assert.equal(published.status, revision === 0 ? 'UNCHANGED' : 'COMMITTED')
+      generation++
+      assert.equal(state.status().vmGeneration, generation)
+      assert.equal(state.status().baseRevision, revision)
+      if (revision !== 0) {
+        const main = format2.validateStateFile(disk.get(file), key)
+        assert.equal(main.vmGeneration, generation)
+        assert.equal(main.revision, revision)
+        const tx = state.beginTurn('IMMEDIATE', 'INIT')
+        assert.equal((await state.commitTurn(tx)).reason, 'INIT_EQUAL')
+        assert.equal((await state.finalSave()).status, 'UNCHANGED')
+      }
+      assert.equal(disk.get(backup), oldBackup)
+      assert.equal(worker.memory.nodes.get(backup)?.id, oldBackupInode)
+      assert.equal(worker.memory.nodes.get(backup)?.mtime, oldBackupMtime)
+      assert(!worker.memory.trace.slice(traceStart).some(event => event.op === 'rename' && event.to === backup))
+      assert(!records.some(event => event.type === 'task-submit' && event.request.kind === 'commit'))
+      return state
+    } catch (error) {
+      await state.close()
+      throw error
+    }
+  }
+  async function commit(state, expectedBackup) {
+    const tx = state.beginTurn('IMMEDIATE', 'INPUT')
+    state.setWorkingState(tx, number(revision + 1))
+    const result = await state.commitTurn(tx)
+    assert.equal(result.status, 'COMMITTED')
+    assert.equal(result.revision, ++revision)
+    assert.equal(result.backup, expectedBackup)
+    const request = records.filter(event => event.type === 'task-submit' && event.request.kind === 'commit').at(-1).request.commit
+    assert.deepEqual(request.backupPolicy, { eligible: true, everyNCommits: 10, minIntervalMs: 60000, retry: false })
+    const main = format2.validateStateFile(disk.get(file), key)
+    assert.equal(main.revision, revision)
+    assert.equal(main.vmGeneration, generation)
+    assert.equal(stateOf(main.encodedState), revision)
+    assert(disk.has(backup), 'first eligible commit bootstraps a backup')
+    const saved = format2.validateStateFile(disk.get(backup), key)
+    if (expectedBackup === 'WRITTEN') {
+      assert.equal(saved.revision, revision)
+      assert.equal(saved.vmGeneration, generation)
+      assert.equal(disk.get(backup), disk.get(file))
+    } else assert.equal(saved.revision, 1)
+  }
+  for (let session = 0; session < 7; session++) {
+    records = []
+    now = 100000 + session * 10000
+    const state = await openSession()
+    const startRevision = revision
+    try {
+      if (session === 6 && failBackup) worker.memory.fail('rename', event => event.to === backup)
+      await commit(state, session === 0 ? 'WRITTEN' : session === 6 ? failBackup ? 'FAILED' : 'WRITTEN' : 'SKIPPED')
+      if (session < 6) await commit(state, 'SKIPPED')
+      assert(revision - startRevision < 10)
+      if (session === 5) {
+        assert.equal(revision, 12)
+        assert.equal(format2.validateStateFile(disk.get(backup), key).revision, 1)
+      }
+    } finally { await state.close() }
+  }
+  if (failBackup) {
+    assert.equal(revision, 13)
+    assert(worker.memory.rules.every(rule => rule.remaining === 0), 'backup rename failure was exercised')
+    records = []
+    const state = await openSession()
+    try { await commit(state, 'WRITTEN') }
+    finally { await state.close() }
+  }
+  const refreshed = disk.get(backup)
+  const refreshedInode = worker.memory.nodes.get(backup).id
+  const refreshedMtime = worker.memory.nodes.get(backup).mtime
+  records = []
+  now += 60000
+  const reopened = await openSession()
+  await reopened.close()
+  assert.equal(disk.get(backup), refreshed)
+  assert.equal(worker.memory.nodes.get(backup).id, refreshedInode)
+  assert.equal(worker.memory.nodes.get(backup).mtime, refreshedMtime)
+  assert.equal(managers.size, failBackup ? 9 : 8)
+})
+
 const legacyTestCount = tests.length
 const { AppActorTurnCoordinator, AppActorTurnError } = load(path.join(root, 'runtime/AppActor.ets'))
 const { StateManager, StateManagerError } = load(path.join(root, 'runtime/StateManager.ets'))
@@ -2007,7 +2118,11 @@ class TurnStorage {
     assert.equal(owned.pre.appId, 'coordinator/version')
     assert.equal(owned.stamp, coordinatedProgram.stamp)
     assert.equal(owned.schemaVersion, 1)
-    assert.equal(typeof owned.backupDue, 'boolean')
+    assert.equal(typeof owned.backupPolicy.eligible, 'boolean')
+    assert.equal(typeof owned.backupPolicy.retry, 'boolean')
+    assert.deepEqual(owned.backupPolicy, {
+      eligible: owned.backupPolicy.eligible, everyNCommits: 10, minIntervalMs: 60000, retry: owned.backupPolicy.retry
+    })
     const base = this.text === null ? { vmGeneration: 1, revision: 0 } :
       format2.validateStateFile(this.text, owned.pre.appId).header
     assert.equal(owned.pre.vmGeneration, base.vmGeneration)

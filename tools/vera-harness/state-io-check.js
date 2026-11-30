@@ -58,6 +58,8 @@ class PoolAdapter {
     if (original.commit) {
       assert.notEqual(args[2].commit, original.commit)
       assert.notEqual(args[2].commit.pre, original.commit.pre)
+      assert.notEqual(args[2].commit.backupPolicy, original.commit.backupPolicy)
+      assert.deepEqual(args[2].commit.backupPolicy, original.commit.backupPolicy)
       assert.notEqual(args[2].commit.payload, original.commit.payload)
       assert.equal(original.commit.payload.byteLength, 0, 'owned buffer detached at execution submission')
     }
@@ -354,7 +356,8 @@ const buffer = text => new TextEncoder().encode(text).buffer
 const metadata = overrides => ({ appId: APP, schemaVersion: 1, vmGeneration: 3, revision: 7, stamp: STAMP, ...overrides })
 const fileText = (overrides = {}, value = SMALL) => format.assembleStateFile(metadata(overrides), value)
 const decode = (file = MAIN) => format.validateStateFile(active.text(file), APP)
-const request = overrides => ({ operationId: 'commit-fixture', pre: { appId: APP, vmGeneration: 3, baseRevision: 7 }, schemaVersion: 1, stamp: STAMP, payload: buffer(SMALL), backupDue: false, ...overrides })
+const backupPolicy = overrides => ({ eligible: false, everyNCommits: 1, minIntervalMs: 0, retry: false, ...overrides })
+const request = overrides => ({ operationId: 'commit-fixture', pre: { appId: APP, vmGeneration: 3, baseRevision: 7 }, schemaVersion: 1, stamp: STAMP, payload: buffer(SMALL), backupPolicy: backupPolicy(), ...overrides })
 const publication = overrides => ({ operationId: 'publish-fixture', appId: APP, nextVmGeneration: 4, expectedSource: 'MAIN', expectedRevision: 7, expectedStamp: STAMP, ...overrides })
 const isTemp = event => /\.tmp$/.test(event.path || '')
 const isMainTemp = event => event.path?.startsWith(MAIN + '.') && !event.path.startsWith(BAK + '.') && isTemp(event)
@@ -403,7 +406,7 @@ test('success / unicode large partial byte IO and native exclusive numeric fd', 
   assert(Buffer.byteLength(LARGE) > 65536)
   active.maxRead = 997
   active.maxWrite = 733
-  const result = io.commit(request({ pre: { appId: APP, vmGeneration: 1, baseRevision: 0 }, payload: buffer(LARGE), backupDue: true }))
+  const result = io.commit(request({ pre: { appId: APP, vmGeneration: 1, baseRevision: 0 }, payload: buffer(LARGE), backupPolicy: backupPolicy({ eligible: true }) }))
   assertMeasured(result, { status: 'COMMITTED', revision: 1, backup: 'WRITTEN' })
   assert.equal(active.text(MAIN), active.text(BAK))
   const loaded = io.load(APP, STAMP)
@@ -441,8 +444,9 @@ for (const [name, pre, status] of [
   ['revision conflict', { vmGeneration: 3, baseRevision: 6 }, 'STALE_REVISION']
 ]) test('CAS / ' + name, io => {
   const old = seed()
-  assert.equal(io.commit(request({ pre: { appId: APP, ...pre } })).status, status)
+  assert.equal(io.commit(request({ pre: { appId: APP, ...pre }, backupPolicy: backupPolicy({ eligible: true, retry: true }) })).status, status)
   assert.equal(active.text(MAIN), old)
+  assert(!active.trace.some(event => event.path === BAK))
   noWrites()
 })
 
@@ -471,7 +475,7 @@ for (const target of [MAIN, BAK]) test('CAS / first-create race ' + path.basenam
 })
 
 for (const vmGeneration of [0, 99]) test('CAS / first absent commit generation ' + vmGeneration + ' is fenced', io => {
-  assertMeasured(io.commit(request({ pre: { appId: APP, vmGeneration, baseRevision: 0 }, backupDue: true })), { status: 'FENCED_COMMIT' })
+  assertMeasured(io.commit(request({ pre: { appId: APP, vmGeneration, baseRevision: 0 }, backupPolicy: backupPolicy({ eligible: true }) })), { status: 'FENCED_COMMIT' })
   assert(!active.nodes.has(MAIN))
   assert(!active.nodes.has(BAK))
   noWrites()
@@ -480,6 +484,16 @@ for (const vmGeneration of [0, 99]) test('CAS / first absent commit generation '
   assert.equal(decode().vmGeneration, 1)
 })
 
+const invalidPolicies = [
+  ['missing', undefined], ['null', null], ['boolean', true], ['number', 1], ['string', 'policy'],
+  ['array', []], ['date', new Date()], ['empty', {}],
+  ...['eligible', 'retry'].flatMap(field => [undefined, null, 0, 1, 'true', {}].map(value =>
+    [field + '=' + String(value), backupPolicy({ [field]: value })])),
+  ...['everyNCommits', 'minIntervalMs'].flatMap(field =>
+    [undefined, null, -1, 0.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1, '1', true].map(value =>
+      [field + '=' + String(value), backupPolicy({ [field]: value })])),
+  ['zero cadence', backupPolicy({ everyNCommits: 0 })]
+]
 const invalidRequests = [
   ['schema', { schemaVersion: 2 }],
   ['malformed JSON', { payload: buffer('[') }],
@@ -490,7 +504,8 @@ const invalidRequests = [
   ['invalid utf8', { payload: Uint8Array.from([0x5b, 0x22, 0xc0, 0xaf, 0x22, 0x5d]).buffer }],
   ['truncated utf8', { payload: Uint8Array.from([0xf0, 0x9f]).buffer }],
   ['payload not buffer', { payload: SMALL }],
-  ['null stamp', { stamp: 'bad\0stamp' }]
+  ['null stamp', { stamp: 'bad\0stamp' }],
+  ...invalidPolicies.map(([name, policy]) => ['backup policy ' + name, { backupPolicy: policy }])
 ]
 for (const [name, overrides] of invalidRequests) test('validation / first commit ' + name + ' never touches disk', io => {
   const result = io.commit(request({ pre: { appId: APP, vmGeneration: 1, baseRevision: 0 }, ...overrides }))
@@ -498,6 +513,209 @@ for (const [name, overrides] of invalidRequests) test('validation / first commit
   assert.equal(result.code, 'STATE_VALIDATION_FAILED')
   assert.equal(active.trace.length, 0)
   assert(!active.nodes.has(MAIN))
+})
+
+function cadenceTest(name, run) {
+  test('cadence / ' + name, () => {
+    const originalNow = Date.now
+    let now = 1800000000000
+    Date.now = () => now
+    const fresh = () => new StateIo(ROOT, { directoryFsync: 'REQUIRED', lockTimeoutMs: 0 })
+    const commit = (policy = {}, overrides = {}) => {
+      const current = active.nodes.has(MAIN) ? decode() : { vmGeneration: 1, revision: 0 }
+      const result = fresh().commit(request({
+        pre: { appId: APP, vmGeneration: current.vmGeneration, baseRevision: current.revision },
+        backupPolicy: backupPolicy({ eligible: true, everyNCommits: 3, minIntervalMs: 1000, ...policy }), ...overrides
+      }))
+      assert.equal(active.fds.size, 0)
+      assert.equal(active.nodes.get(LOCK)?.owner, null)
+      noTemps()
+      return result
+    }
+    try { run({ fresh, commit, advance: ms => { now += ms }, now: () => now }) }
+    finally { Date.now = originalNow }
+  })
+}
+
+for (const [name, text] of [
+  ['absent', undefined], ['corrupt JSON', '{'], ['invalid utf8', Buffer.from([0xff])],
+  ['legacy', JSON.stringify({ stamp: STAMP, value: JSON.parse(SMALL) })],
+  ['stamp mismatch', fileText({ stamp: 'old stamp' })],
+  ['generation ahead', fileText({ vmGeneration: 4, revision: 1 })],
+  ['revision ahead', fileText({ revision: 8 })],
+  ['older generation revision ahead', fileText({ vmGeneration: 1, revision: 8 })],
+  ['hash mismatch', fileText().replace('hello', 'jello')],
+  ['length mismatch', fileText().replace(/"payloadLength":\d+/, '"payloadLength":1')],
+  ['identity mismatch', fileText({ appId: 'other/app' })],
+  ['schema mismatch', fileText({ schemaVersion: 2 })],
+  ['trailing garbage', fileText() + 'garbage']
+]) cadenceTest('bootstrap ' + name + ' ignores thresholds', ({ commit }) => {
+  seed()
+  if (text !== undefined) active.put(BAK, text)
+  assertMeasured(commit({ everyNCommits: Number.MAX_SAFE_INTEGER - 1, minIntervalMs: Number.MAX_SAFE_INTEGER - 1 }),
+    { status: 'COMMITTED', revision: 8, backup: 'WRITTEN' })
+  assert.equal(active.text(BAK), active.text(MAIN))
+})
+
+cadenceTest('first eligible commit bootstraps then fresh workers retain disk cadence', ({ commit, advance }) => {
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 1, backup: 'WRITTEN' })
+  const first = active.nodes.get(BAK)
+  for (const revision of [2, 3, 4]) {
+    assertMeasured(commit(), { status: 'COMMITTED', revision, backup: 'SKIPPED' })
+    assert.equal(active.nodes.get(BAK), first)
+  }
+  advance(1000)
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 5, backup: 'WRITTEN' })
+  const second = active.nodes.get(BAK)
+  advance(1000)
+  for (const revision of [6, 7]) {
+    assertMeasured(commit(), { status: 'COMMITTED', revision, backup: 'SKIPPED' })
+    assert.equal(active.nodes.get(BAK), second)
+  }
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 8, backup: 'WRITTEN' })
+  assert.equal(decode(BAK).revision, 8)
+})
+
+for (const progress of [2, 3]) for (const age of [999, 1000]) cadenceTest('commit AND interval boundary progress=' + progress + ' age=' + age, ({ commit }) => {
+  seed()
+  const old = active.put(BAK, fileText({ revision: 8 - progress }), 'file', age)
+  const due = progress >= 3 && age >= 1000
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 8, backup: due ? 'WRITTEN' : 'SKIPPED' })
+  assert.equal(active.nodes.get(BAK) === old, !due)
+})
+
+cadenceTest('healthy stale backup across repeated generation publication is normal', ({ fresh, commit, advance }) => {
+  seed()
+  const old = active.put(BAK, fileText(), 'file', 2000)
+  for (const generation of [4, 5]) {
+    assertMeasured(fresh().publishGeneration(publication({ nextVmGeneration: generation, expectedRevision: generation + 3 })),
+      { status: 'COMMITTED', revision: generation + 3, backup: 'SKIPPED' })
+    assertMeasured(commit(), { status: 'COMMITTED', revision: generation + 4, backup: 'SKIPPED' })
+    assert.equal(active.nodes.get(BAK), old)
+  }
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 10, backup: 'WRITTEN' })
+  assert.equal(decode(BAK).vmGeneration, 5)
+  advance(1000)
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 11, backup: 'SKIPPED' })
+})
+
+cadenceTest('older generation still waits for interval after progress threshold', ({ fresh, commit, advance }) => {
+  seed()
+  const old = active.put(BAK, fileText({ revision: 5 }))
+  assert.equal(fresh().publishGeneration(publication()).status, 'COMMITTED')
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 8, backup: 'SKIPPED' })
+  assert.equal(active.nodes.get(BAK), old)
+  advance(1000)
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 9, backup: 'WRITTEN' })
+})
+
+for (const present of [false, true]) cadenceTest('ineligible commits never inspect backup even with retry present=' + present, ({ commit, advance }) => {
+  seed()
+  const old = present ? active.put(BAK, fileText({ revision: 7 })) : undefined
+  for (const revision of [8, 9, 10]) {
+    active.trace = []
+    assertMeasured(commit({ eligible: false, retry: true }), { status: 'COMMITTED', revision, backup: 'SKIPPED' })
+    assert(!active.trace.some(event => event.path === BAK || isBakTemp(event)))
+    assert.equal(active.nodes.get(BAK), old)
+  }
+  advance(1000)
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 11, backup: 'WRITTEN' })
+})
+
+for (const mtime of [NaN, Infinity, -Infinity, -1, undefined, null, '1800000000', Number.MAX_SAFE_INTEGER, 1800000010]) {
+  for (const progress of [2, 3]) cadenceTest('future or invalid mtime=' + String(mtime) + ' progress=' + progress, ({ commit }) => {
+    seed()
+    active.put(BAK, fileText({ revision: 8 - progress })).mtime = mtime
+    assertMeasured(commit(), { status: 'COMMITTED', revision: 8, backup: progress >= 3 ? 'WRITTEN' : 'SKIPPED' })
+  })
+}
+
+for (const age of [0, 2000]) cadenceTest('fully validated backup and mtime use same opened descriptor age=' + age, ({ commit }) => {
+  seed()
+  const opened = active.put(BAK, fileText({ revision: 5 }), 'file', age)
+  const replacement = BAK + '.replacement'
+  active.put(replacement, fileText({ revision: 5 }), 'file', age === 0 ? 2000 : 0)
+  active.once(event => event.op === 'read' && event.path === BAK, () => active.renameSync(replacement, BAK))
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 8, backup: age === 0 ? 'SKIPPED' : 'WRITTEN' })
+  const events = active.trace.filter(event => ['read', 'stat'].includes(event.op) && event.path === BAK)
+  assert(events.length >= 4)
+  assert(events.every(event => event.fd === events[0].fd && event.inode === opened.id))
+  assert.equal(active.trace.filter(event => event.op === 'open' && event.path === BAK).length, 1)
+})
+
+for (const method of ['load', 'readCommittedReadOnly']) test('mtime / regular ' + method + ' does not inspect timestamp', io => {
+  const old = seed()
+  let reads = 0
+  const original = active.statSync
+  active.statSync = function(file) {
+    const stat = original.call(this, file)
+    if (typeof file !== 'string' && this.descriptor(file).path === MAIN) {
+      reads++
+      Object.defineProperty(stat, 'mtime', { get() { throw nativeError() } })
+    }
+    return stat
+  }
+  const loaded = io[method](APP, STAMP)
+  assert.equal(loaded.kind, 'READY')
+  assert.equal(loaded.encodedState, SMALL)
+  assert.equal(active.text(MAIN), old)
+  assert(reads >= 2)
+  noWrites()
+})
+
+for (const retry of [false, true]) for (const code of [13900005, 13900001, 13900012]) {
+for (const op of ['open', 'read', 'stat', 'mtime', 'hash']) cadenceTest('backup ' + op + ' failure code=' + code + ' retry=' + retry + ' is nonfatal and never overwrites unreadable backup', ({ commit }) => {
+  seed()
+  const old = active.put(BAK, fileText({ revision: 5 }), 'file', 2000)
+  let stats = 0
+  if (op === 'mtime') active.once(event => event.op === 'stat' && event.path === BAK && ++stats === 3, () => { throw nativeError(code) })
+  else if (op === 'hash') active.once(event => event.op === 'read' && event.path === BAK, () => {
+    cryptoFailure = { stage: 'digest', error: nativeError('CRYPTO_OPERATION_FAILED') }
+  })
+  else active.fail(op, event => event.path === BAK, code)
+  assertMeasured(commit({ retry }), { status: 'COMMITTED', revision: 8, backup: 'FAILED' })
+  assert.equal(decode().revision, 8)
+  assert.equal(active.nodes.get(BAK), old)
+  assert(!active.trace.some(event => isBakTemp(event) || (event.op === 'rename' && event.to === BAK)))
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 9, backup: 'WRITTEN' })
+})
+}
+
+cadenceTest('retry forces eligible backup despite unmet thresholds after unconfirmed backup durability', ({ commit }) => {
+  seed()
+  active.put(BAK, fileText({ revision: 5 }), 'file', 2000)
+  active.once(event => event.op === 'rename' && event.to === BAK, () => active.fail('fsync', event => event.path === DIR))
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 8, backup: 'FAILED' })
+  assert.equal(decode(BAK).revision, 8)
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 9, backup: 'SKIPPED' })
+  assertMeasured(commit({ retry: true, everyNCommits: 100, minIntervalMs: 100000 }),
+    { status: 'COMMITTED', revision: 10, backup: 'WRITTEN' })
+})
+
+cadenceTest('failed backup write retains disk progress for next fresh worker', ({ commit }) => {
+  seed()
+  const old = active.put(BAK, fileText({ revision: 5 }), 'file', 2000)
+  active.fail('write', isBakTemp)
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 8, backup: 'FAILED' })
+  assert.equal(active.nodes.get(BAK), old)
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 9, backup: 'WRITTEN' })
+})
+
+cadenceTest('main is durable before backup inspection and lock excludes peer through backup sync', ({ fresh, commit }) => {
+  seed()
+  active.put(BAK, fileText({ revision: 5 }), 'file', 2000)
+  active.once(event => event.op === 'open' && event.path === BAK, () => {
+    assert.equal(decode().revision, 8)
+    const rename = active.trace.findIndex(event => event.op === 'rename' && event.to === MAIN)
+    assert(active.trace.slice(rename + 1).some(event => event.op === 'fsync' && event.path === DIR))
+    assert.equal(fresh().commit(request()).status, 'STALE')
+  })
+  active.once(event => event.op === 'rename' && event.to === BAK, () => {
+    active.once(event => event.op === 'fsync' && event.path === DIR, () => {
+      assert.equal(fresh().commit(request()).status, 'STALE')
+    })
+  })
+  assertMeasured(commit(), { status: 'COMMITTED', revision: 8, backup: 'WRITTEN' })
 })
 
 for (const [name, setup, expected] of [
@@ -867,7 +1085,7 @@ test('fault / short writes then error cleans partially written temp', io => {
 test('fault / directory fsync after main rename COMMIT_UNCERTAIN new main visible', io => {
   seed()
   active.fail('fsync', event => event.path === DIR)
-  const result = io.commit(request({ backupDue: true }))
+  const result = io.commit(request({ backupPolicy: backupPolicy({ eligible: true }) }))
   assertMeasured(result, { status: 'COMMIT_UNCERTAIN', code: 'STATE_COMMIT_UNCERTAIN', stage: 'commit-main-dir-fsync' })
   assert.equal(decode().revision, 8)
   assert(!active.nodes.has(BAK))
@@ -882,7 +1100,7 @@ for (const [name, op, count] of faults) test('fault / backup temp ' + name + ' C
     if (count !== undefined) return count
     throw nativeError()
   })
-  assertMeasured(io.commit(request({ backupDue: true })), { status: 'COMMITTED', revision: 8, backup: 'FAILED' })
+  assertMeasured(io.commit(request({ backupPolicy: backupPolicy({ eligible: true }) })), { status: 'COMMITTED', revision: 8, backup: 'FAILED' })
   assert.equal(decode().revision, 8)
   assert.equal(active.text(BAK), backup)
   noTemps()
@@ -893,7 +1111,7 @@ test('fault / backup directory fsync failure still COMMITTED backup FAILED', io 
   active.once(event => event.op === 'rename' && event.to === BAK, () => {
     active.fail('fsync', event => event.path === DIR)
   })
-  assertMeasured(io.commit(request({ backupDue: true })), { status: 'COMMITTED', revision: 8, backup: 'FAILED' })
+  assertMeasured(io.commit(request({ backupPolicy: backupPolicy({ eligible: true }) })), { status: 'COMMITTED', revision: 8, backup: 'FAILED' })
   assert.equal(active.text(MAIN), active.text(BAK))
   noTemps()
 })
@@ -945,7 +1163,7 @@ for (const operation of ['commit', 'publishGeneration']) {
 test('durability / explicitly unsupported directory fsync reduced path', () => {
   seed()
   const io = new StateIo(ROOT, { directoryFsync: 'UNSUPPORTED', lockTimeoutMs: 0, tmpOrphanAgeMs: 60000 })
-  assertMeasured(io.commit(request({ backupDue: true })), { status: 'COMMITTED', revision: 8, backup: 'WRITTEN' })
+  assertMeasured(io.commit(request({ backupPolicy: backupPolicy({ eligible: true }) })), { status: 'COMMITTED', revision: 8, backup: 'WRITTEN' })
   const syncs = active.trace.filter(event => event.op === 'fsync')
   assert.equal(syncs.length, 2)
   assert(syncs.every(event => event.kind === 'file' && isTemp(event)))
@@ -1574,7 +1792,7 @@ async function checkTaskPool() {
     const lane = pool(1048576, options)
     poolAdapter.plans.push({ hold: true })
     const waiting = lane.readHeader(APP)
-    const input = request({ backupDue: true })
+    const input = request({ backupPolicy: backupPolicy({ eligible: true, everyNCommits: 7, minIntervalMs: 1000, retry: true }) })
     const encoded = SMALL
     const committed = lane.commit(input)
     const next = publication({ expectedRevision: 8 })
@@ -1586,7 +1804,10 @@ async function checkTaskPool() {
     input.pre.baseRevision = 999
     input.operationId = 'changed'
     input.stamp = 'changed'
-    input.backupDue = false
+    input.backupPolicy.eligible = false
+    input.backupPolicy.everyNCommits = 999
+    input.backupPolicy.minIntervalMs = 999999
+    input.backupPolicy.retry = false
     next.operationId = 'changed'
     next.expectedRevision = 999
     next.nextVmGeneration = 999
@@ -1601,6 +1822,8 @@ async function checkTaskPool() {
     assert.equal(format.validateStateFile(active.text(BAK), APP).revision, 8)
     assert.equal(poolAdapter.executions[1].args[1].directoryFsync, 'REQUIRED')
     assert.equal(poolAdapter.executions[1].args[1].lockTimeoutMs, 0)
+    assert.deepEqual(poolAdapter.executions[1].args[2].commit.backupPolicy,
+      backupPolicy({ eligible: true, everyNCommits: 7, minIntervalMs: 1000, retry: true }))
     await lane.close()
   })
 
@@ -1619,6 +1842,8 @@ async function checkTaskPool() {
     assert.notEqual(execution.task.args[1], options)
     assert.notEqual(owned, input)
     assert.notEqual(owned.pre, input.pre)
+    assert.notEqual(owned.backupPolicy, input.backupPolicy)
+    assert.deepEqual(owned.backupPolicy, input.backupPolicy)
     assert.notEqual(owned.payload, callerPayload)
     assert.equal(owned.payload.byteLength, 0)
     assert.equal(input.payload, callerPayload)
@@ -1627,6 +1852,12 @@ async function checkTaskPool() {
     assert.equal(Buffer.from(execution.args[2].commit.payload).toString('hex'), expectedBytes)
     options.directoryFsync = 'UNSUPPORTED'
     input.pre.baseRevision = 999
+    input.backupPolicy.eligible = true
+    input.backupPolicy.everyNCommits = 999
+    input.backupPolicy.minIntervalMs = 999999
+    input.backupPolicy.retry = true
+    assert.deepEqual(execution.args[2].commit.backupPolicy, backupPolicy())
+    assert.deepEqual(owned.backupPolicy, backupPolicy())
     new Uint8Array(callerPayload).fill(0)
     assert.equal(execution.args[1].directoryFsync, 'REQUIRED')
     assert.equal(execution.args[2].commit.pre.baseRevision, 7)
@@ -1660,9 +1891,13 @@ async function checkTaskPool() {
   await asyncTest('pool / invalid DTOs and duplicate IDs fail before task creation', async () => {
     const lane = pool()
     const invalid = [null, new Date(), request({ pre: null }), request({ pre: { appId: APP, vmGeneration: -1, baseRevision: 0 } }),
-      request({ payload: new Uint8Array(4) }), request({ stamp: 'bad\0stamp' }), request({ backupDue: 1 }),
+      request({ payload: new Uint8Array(4) }), request({ stamp: 'bad\0stamp' }), request({ backupDue: true }),
       request({ vm: {} }), request({ pre: { appId: APP, vmGeneration: 1, baseRevision: 0, actor: {} } }),
-      request({ operationId: () => 'invalid-id' })]
+      request({ operationId: () => 'invalid-id' }),
+      ...invalidPolicies.map(([, policy]) => request({ backupPolicy: policy })),
+      request({ backupPolicy: backupPolicy({ actor: {} }) }),
+      request({ backupPolicy: backupPolicy({ everyNCommits: () => 1 }) }),
+      request({ backupPolicy: backupPolicy({ minIntervalMs: new Number(0) }) })]
     for (let i = 0; i < invalid.length; i++) {
       const input = invalid[i]
       if (input && typeof input.operationId === 'string') input.operationId = 'invalid:' + i
@@ -1740,7 +1975,7 @@ async function checkTaskPool() {
     seed()
     const lane = pool()
     poolAdapter.plans.push({ hold: true })
-    const first = lane.commit(request({ backupDue: true }))
+    const first = lane.commit(request({ backupPolicy: backupPolicy({ eligible: true }) }))
     const second = lane.publishGeneration(publication({ expectedRevision: 8 }))
     let drained = false
     const closing = lane[method]().then(() => { drained = true })

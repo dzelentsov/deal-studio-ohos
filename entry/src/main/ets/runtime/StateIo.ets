@@ -47,13 +47,20 @@ export interface CommitPrecondition {
   baseRevision: number
 }
 
+export interface StateBackupPolicy {
+  eligible: boolean
+  everyNCommits: number
+  minIntervalMs: number
+  retry: boolean
+}
+
 export interface CommitTaskRequest {
   operationId: string
   pre: CommitPrecondition
   schemaVersion: number
   stamp: string
   payload: ArrayBuffer
-  backupDue: boolean
+  backupPolicy: StateBackupPolicy
 }
 
 export interface PublishGenerationRequest {
@@ -225,6 +232,7 @@ interface FileRead {
   kind: 'VALID' | 'ABSENT' | 'CORRUPT' | 'IO'
   text?: string
   data?: DecodedStateData
+  mtimeMs?: number
   error?: StateIoError
 }
 
@@ -434,7 +442,7 @@ export class StateIo {
     this.syncDirectory(this.root, 'project-dir-sync')
   }
 
-  private readFile(path: string, appId: string, stage: string): FileRead {
+  private readFile(path: string, appId: string, stage: string, includeMtime: boolean = false): FileRead {
     let file: fs.File | null = null
     try {
       try { file = fs.openSync(path, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW) }
@@ -447,7 +455,14 @@ export class StateIo {
       if (fileSize(file, stage) !== size) { throw new StateIoError('STATE_CORRUPTED', stage + '-changed') }
       let text = strictUtf8(bytes, stage)
       let data = validateStateFile(text, appId, STATE_SCHEMA_VERSION)
-      return { kind: 'VALID', text: text, data: data }
+      let mtimeMs: number | undefined
+      if (includeMtime) {
+        try {
+          let mtime = fs.statSync(file.fd).mtime
+          if (typeof mtime === 'number') { mtimeMs = mtime * 1000 }
+        } catch (error) { throw failure(error, stage + '-mtime', 'STATE_READ_FAILED') }
+      }
+      return { kind: 'VALID', text: text, data: data, mtimeMs: mtimeMs }
     } catch (error) {
       let issue = failure(error, stage, 'STATE_READ_FAILED')
       return { kind: issue.code === 'STATE_CORRUPTED' ? 'CORRUPT' : 'IO', error: issue }
@@ -841,6 +856,24 @@ export class StateIo {
     finally { closeQuietly(file) }
   }
 
+  private shouldBackup(paths: StatePaths, request: CommitTaskRequest, revision: number): boolean {
+    let backup = this.readFile(paths.backup, request.pre.appId, 'commit-backup', true)
+    if (backup.kind === 'IO') { throw backup.error as StateIoError }
+    if (backup.kind !== 'VALID') { return true }
+    let data = backup.data as DecodedStateData
+    let policy = request.backupPolicy
+    if (data.format !== 'FORMAT2' || data.stamp !== request.stamp ||
+        data.vmGeneration > request.pre.vmGeneration || data.revision > request.pre.baseRevision || policy.retry) {
+      return true
+    }
+    let mtimeMs = backup.mtimeMs
+    let now = Date.now()
+    let elapsed = mtimeMs === undefined || !Number.isFinite(mtimeMs) || mtimeMs < 0 ||
+      mtimeMs >= Number.MAX_SAFE_INTEGER || !Number.isFinite(now) || mtimeMs > now ||
+      now - mtimeMs >= policy.minIntervalMs
+    return revision - data.revision >= policy.everyNCommits && elapsed
+  }
+
   commit(request: CommitTaskRequest): CommitResult {
     let metrics: StateLockMetrics = {}
     let result = this.commitMeasured(request, metrics)
@@ -855,7 +888,10 @@ export class StateIo {
           !counter(request.pre.vmGeneration) || !counter(request.pre.baseRevision) ||
           request.pre.baseRevision + 1 >= Number.MAX_SAFE_INTEGER || request.schemaVersion !== STATE_SCHEMA_VERSION ||
           typeof request.stamp !== 'string' || request.stamp.indexOf('\u0000') >= 0 ||
-          !(request.payload instanceof ArrayBuffer) || typeof request.backupDue !== 'boolean') {
+          !(request.payload instanceof ArrayBuffer) || !request.backupPolicy ||
+          typeof request.backupPolicy.eligible !== 'boolean' || typeof request.backupPolicy.retry !== 'boolean' ||
+          !counter(request.backupPolicy.everyNCommits) || request.backupPolicy.everyNCommits === 0 ||
+          !counter(request.backupPolicy.minIntervalMs)) {
         throw new StateIoError('STATE_VALIDATION_FAILED', 'commit-request')
       }
       let paths = this.paths(request.pre.appId)
@@ -898,11 +934,17 @@ export class StateIo {
       this.safeWrite(paths.main, paths.directory, text, 'commit-main')
       let backup: 'WRITTEN' | 'SKIPPED' | 'FAILED' = 'SKIPPED'
       let backupDurationMs: number | undefined
-      if (request.backupDue) {
+      if (request.backupPolicy.eligible) {
         let start = this.telemetryNow()
-        try { this.safeWrite(paths.backup, paths.directory, text, 'commit-backup'); backup = 'WRITTEN' }
-        catch (_error) { backup = 'FAILED' }
-        finally { backupDurationMs = this.telemetryDuration(start) }
+        try {
+          if (this.shouldBackup(paths, request, revision)) {
+            this.safeWrite(paths.backup, paths.directory, text, 'commit-backup')
+            backup = 'WRITTEN'
+          }
+        } catch (_error) { backup = 'FAILED' }
+        finally {
+          if (backup !== 'SKIPPED') { backupDurationMs = this.telemetryDuration(start) }
+        }
       }
       let result: CommittedResult = { status: 'COMMITTED', revision: revision, backup: backup }
       if (backupDurationMs !== undefined) { result.backupDurationMs = backupDurationMs }

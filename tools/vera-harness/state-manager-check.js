@@ -83,7 +83,7 @@ class RecordingPolicy extends CommitPolicy {
   effective(...args) { this.calls.push(['effective', ...args]); return super.effective(...args) }
   throttledDue(...args) { this.calls.push(['throttledDue', ...args]); return super.throttledDue(...args) }
   checkpointDue(...args) { this.calls.push(['checkpointDue', ...args]); return super.checkpointDue(...args) }
-  backupDue(...args) { this.calls.push(['backupDue', ...args]); return super.backupDue(...args) }
+  backupEligible(...args) { this.calls.push(['backupEligible', ...args]); return super.backupEligible(...args) }
   transient(...args) { this.calls.push(['transient', ...args]); return super.transient(...args) }
 }
 load(path.join(root, 'runtime/shared/StatePort.ets'))
@@ -238,12 +238,18 @@ class StorageFixture {
       assert.equal(request.appId, APP)
       return structuredClone(request)
     }
-    assert.deepEqual(Object.keys(request).sort(), ['backupDue', 'operationId', 'payload', 'pre', 'schemaVersion', 'stamp'].sort())
+    assert.deepEqual(Object.keys(request).sort(), ['backupPolicy', 'operationId', 'payload', 'pre', 'schemaVersion', 'stamp'].sort())
     assert.deepEqual(Object.keys(request.pre).sort(), ['appId', 'baseRevision', 'vmGeneration'])
     assert.equal(request.pre.appId, APP)
     assert.equal(request.schemaVersion, 1)
     assert.equal(request.stamp, STAMP)
-    assert.equal(typeof request.backupDue, 'boolean')
+    assert.deepEqual(Object.keys(request.backupPolicy).sort(), ['eligible', 'everyNCommits', 'minIntervalMs', 'retry'])
+    assert.equal(typeof request.backupPolicy.eligible, 'boolean')
+    assert.equal(typeof request.backupPolicy.retry, 'boolean')
+    for (const [key, minimum] of [['everyNCommits', 1], ['minIntervalMs', 0]]) {
+      assert(Number.isSafeInteger(request.backupPolicy[key]))
+      assert(request.backupPolicy[key] >= minimum && request.backupPolicy[key] < Number.MAX_SAFE_INTEGER)
+    }
     assert(request.payload instanceof ArrayBuffer)
     const owned = structuredClone(request, { transfer: [request.payload] })
     assert.equal(request.payload.byteLength, 0, 'manager relinquishes its DTO buffer')
@@ -261,7 +267,7 @@ class StorageFixture {
       }, encodedState), APP)
       this.disk = { kind: 'READY', format: 'FORMAT2', source: 'MAIN', stamp: STAMP,
         matchingStamp: true, encodedState, header: data.header, recovered: false }
-      return { operationId: owned.operationId, result: { status: 'COMMITTED', revision, backup: owned.backupDue ? 'WRITTEN' : 'SKIPPED' } }
+      return { operationId: owned.operationId, result: { status: 'COMMITTED', revision, backup: 'SKIPPED' } }
     })
   }
   publishGeneration(request) {
@@ -446,16 +452,12 @@ for (const checkpointMs of [1, 2500, 5000]) test('CommitPolicy checkpoint uses l
   for (const now of [-1, NaN, Infinity, -Infinity]) assert.equal(policy.checkpointDue(now, 0, 0), false)
 })
 for (const reason of ['IMMEDIATE', 'THROTTLED', 'PERIODIC', 'BACKGROUND', 'FINAL']) {
-  test('CommitPolicy backup reason/count/time boundaries ' + reason, () => {
-    const policy = new CommitPolicy({ backupEveryNCommits: 10, backupMinIntervalMs: 60000 })
-    for (const commits of [0, 8, 9, 10]) {
-      for (const age of [-1, 0, 59999, 60000, 60001]) {
-        assert.equal(policy.backupDue(reason, commits, 10000, 10000 + age),
-          ['IMMEDIATE', 'BACKGROUND', 'FINAL'].includes(reason) && commits >= 9 && age >= 60000)
-      }
+  test('CommitPolicy backup eligibility depends only on reason ' + reason, () => {
+    for (const [backupEveryNCommits, backupMinIntervalMs] of [[1, 0], [10, 60000],
+      [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER - 1]]) {
+      const policy = new CommitPolicy({ backupEveryNCommits, backupMinIntervalMs })
+      assert.equal(policy.backupEligible(reason), ['IMMEDIATE', 'BACKGROUND', 'FINAL'].includes(reason))
     }
-    assert.equal(new CommitPolicy({ backupEveryNCommits: 1, backupMinIntervalMs: 0 })
-      .backupDue(reason, 0, 0, 0), ['IMMEDIATE', 'BACKGROUND', 'FINAL'].includes(reason))
   })
 }
 for (const code of [
@@ -716,7 +718,8 @@ for (const commitClass of ['VOLATILE', 'THROTTLED']) {
     assert.equal(encodedN(c.manager.committedSnapshot().encoded), 5)
     assert.equal(c.guard.count('accept'), 1)
     assert.deepEqual(c.guard.host.tickers, ['old-ticker', 'accepted'])
-    assert.equal(c.storage.calls.find(call => call.kind === 'commit').input.backupDue, true)
+    assert.deepEqual(c.storage.calls.find(call => call.kind === 'commit').input.backupPolicy,
+      { eligible: true, everyNCommits: 1, minIntervalMs: 0, retry: false })
   })
 }
 test('effect no-op remains disabled even with explicit proof and equal digest', async () => {
@@ -2634,43 +2637,93 @@ test('confirmed commit with unconfirmable snapshot faults without rollback, effe
   assert.equal(c.guard.count('discard'), 1)
   await quarantined(c)
 })
-test('backup counters reset only on WRITTEN; FAILED/SKIPPED preserve due eligibility and durable commit', async () => {
-  const c = await ready({ policy: new RecordingPolicy({ backupEveryNCommits: 2, backupMinIntervalMs: 0 }) })
-  const due = []
-  for (const backup of ['SKIPPED', 'FAILED', 'SKIPPED', 'WRITTEN', 'SKIPPED']) {
-    c.storage.plan('commit', { after: (replyValue, request) => {
-      due.push(request.backupDue)
+for (const [everyNCommits, minIntervalMs] of [[1, 0], [7, 43210],
+  [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER - 1]]) {
+  test('backup requests propagate eligibility and thresholds ' + everyNCommits + '/' + minIntervalMs, async () => {
+    const policy = new RecordingPolicy({ backupEveryNCommits: everyNCommits, backupMinIntervalMs: minIntervalMs })
+    const c = await ready({ policy })
+    const reasons = ['IMMEDIATE', 'THROTTLED', 'PERIODIC', 'BACKGROUND', 'FINAL']
+    for (const [index, reason] of reasons.entries()) {
+      c.clock.value += policy.throttleMs
+      let result
+      if (reason === 'IMMEDIATE' || reason === 'THROTTLED') result = await turn(c, index + 2, reason)
+      else {
+        await turn(c, index + 2)
+        result = await (reason === 'FINAL' ? c.manager.finalSave() : c.manager.checkpoint(reason))
+      }
+      assert.equal(result.status, 'COMMITTED')
+      assert.equal(result.backup, 'SKIPPED')
+      assert.deepEqual(c.storage.calls.filter(call => call.kind === 'commit').at(-1).input.backupPolicy,
+        { eligible: ['IMMEDIATE', 'BACKGROUND', 'FINAL'].includes(reason), everyNCommits, minIntervalMs, retry: false })
+    }
+    assert.equal(c.storage.count('commit'), reasons.length)
+    assert.deepEqual(policy.calls.filter(call => call[0] === 'backupEligible'), reasons.map(reason => ['backupEligible', reason]))
+  })
+}
+test('backup retry survives SKIPPED including ineligible commits and clears only on WRITTEN', async () => {
+  const c = await ready({ policy: new RecordingPolicy({ backupEveryNCommits: 7, backupMinIntervalMs: 60000 }) })
+  const steps = [
+    ['IMMEDIATE', 'SKIPPED', false], ['IMMEDIATE', 'FAILED', false],
+    ['THROTTLED', 'SKIPPED', true], ['PERIODIC', 'SKIPPED', true],
+    ['BACKGROUND', 'SKIPPED', true], ['IMMEDIATE', 'FAILED', true],
+    ['FINAL', 'WRITTEN', true], ['PERIODIC', 'SKIPPED', false], ['IMMEDIATE', 'SKIPPED', false]
+  ]
+  for (const [index, [reason, backup, retry]] of steps.entries()) {
+    c.clock.value += c.policy.throttleMs
+    c.storage.plan('commit', { after: replyValue => {
       replyValue.result.backup = backup
       return replyValue
     } })
-    assert.equal((await turn(c, due.length + 2, 'IMMEDIATE')).status, 'COMMITTED')
+    let result
+    if (reason === 'IMMEDIATE' || reason === 'THROTTLED') result = await turn(c, index + 2, reason)
+    else {
+      await turn(c, index + 2)
+      result = await (reason === 'FINAL' ? c.manager.finalSave() : c.manager.checkpoint(reason))
+    }
+    assert.equal(result.status, 'COMMITTED')
+    assert.equal(result.backup, backup)
+    assert.deepEqual(c.storage.calls.filter(call => call.kind === 'commit').at(-1).input.backupPolicy,
+      { eligible: ['IMMEDIATE', 'BACKGROUND', 'FINAL'].includes(reason), everyNCommits: 7, minIntervalMs: 60000, retry })
+    assert.equal(c.manager.status().baseRevision, index + 1)
     assert.equal(c.manager.status().dirty, false)
     assert.equal(c.manager.status().phase, 'READY')
+    assert.equal(encodedN(c.storage.disk.encodedState), index + 2)
+    assert.equal(encodedN(c.manager.committedSnapshot().encoded), index + 2)
   }
-  assert.deepEqual(due, [false, true, true, true, false])
-  assert.equal(c.manager.status().baseRevision, 5)
-  assert.equal(c.events.filter(event => event.code === 'STATE_BACKUP' && event.stage === 'FAILED').length, 1)
+  assert.equal(c.storage.count('commit'), steps.length)
+  assert.deepEqual(c.policy.calls.filter(call => call[0] === 'backupEligible'), steps.map(([reason]) => ['backupEligible', reason]))
+  assert.equal(c.events.filter(event => event.code === 'STATE_BACKUP' && event.stage === 'FAILED').length, 2)
   assert.equal(c.guard.count('rollback'), 0)
 })
-test('backup minimum interval and periodic/background/final reasons are passed exact policy metadata', async () => {
-  const policy = new RecordingPolicy({ backupMinIntervalMs: 60000 })
-  const c = await ready({ policy })
-  c.clock.value = 60000
-  await turn(c, 2, 'IMMEDIATE')
-  c.clock.value++
-  await turn(c, 3)
-  await c.manager.checkpoint('PERIODIC')
-  await turn(c, 4)
-  await c.manager.checkpoint('BACKGROUND')
-  c.clock.value = 120000
-  await turn(c, 5)
-  await c.manager.finalSave()
-  const writes = c.storage.calls.filter(call => call.kind === 'commit')
-  assert.deepEqual(writes.map(call => call.input.backupDue), [true, false, false, true])
-  const decisions = policy.calls.filter(call => call[0] === 'backupDue')
-  assert.deepEqual(decisions.map(call => call[1]), ['IMMEDIATE', 'PERIODIC', 'BACKGROUND', 'FINAL'])
-  assert.deepEqual(decisions.map(call => call[3]), [0, 60000, 60000, 60000])
-})
+for (const retry of [false, true]) {
+  test('no-op saves never request backups or consume retry=' + retry, async () => {
+    const c = await ready({ disk: diskState() })
+    if (retry) {
+      c.storage.plan('commit', { after: replyValue => { replyValue.result.backup = 'FAILED'; return replyValue } })
+      assert.equal((await turn(c, 2, 'IMMEDIATE')).status, 'COMMITTED')
+    }
+    const writes = c.storage.count('commit')
+    const decisions = c.policy.calls.filter(call => call[0] === 'backupEligible')
+    const snapshot = c.manager.committedSnapshot()
+    const backups = c.events.filter(event => event.code === 'STATE_BACKUP').length
+    c.clock.value += 120000
+    for (const source of ['INIT', 'CARRY']) {
+      const tx = c.manager.beginTurn('IMMEDIATE', source)
+      assert.equal((await c.manager.commitTurn(tx)).reason, 'INIT_EQUAL')
+    }
+    assert.equal(await c.manager.checkpoint('PERIODIC'), null)
+    assert.equal(await c.manager.checkpoint('BACKGROUND'), null)
+    assert.equal(await c.manager.checkpointIfDue(c.clock.value), null)
+    assert.equal((await c.manager.finalSave()).reason, 'CLEAN')
+    assert.equal(c.storage.count('commit'), writes)
+    assert.deepEqual(c.policy.calls.filter(call => call[0] === 'backupEligible'), decisions)
+    assert.equal(c.events.filter(event => event.code === 'STATE_BACKUP').length, backups)
+    assert.deepEqual(c.manager.committedSnapshot(), snapshot)
+    assert.equal((await turn(c, 3, 'IMMEDIATE')).status, 'COMMITTED')
+    assert.deepEqual(c.storage.calls.filter(call => call.kind === 'commit').at(-1).input.backupPolicy,
+      { eligible: true, everyNCommits: 1, minIntervalMs: 0, retry })
+  })
+}
 test('checkpoint uncertain result during active volatile scope quarantines and later scope settlement discards', async () => {
   const c = await ready()
   await turn(c, 2)

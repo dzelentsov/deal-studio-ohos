@@ -252,7 +252,7 @@ export class StateIoTaskPool {
     let id = ''
     let reserved = false
     try {
-      check(record(request, ['operationId', 'pre', 'schemaVersion', 'stamp', 'payload', 'backupDue']), 'commit-request')
+      check(record(request, ['operationId', 'pre', 'schemaVersion', 'stamp', 'payload', 'backupPolicy']), 'commit-request')
       id = typeof request.operationId === 'string' ? request.operationId : ''
       this.admit()
       this.reserve(id)
@@ -260,14 +260,21 @@ export class StateIoTaskPool {
       check(record(request.pre, ['appId', 'vmGeneration', 'baseRevision']) && appId(request.pre.appId) &&
         counter(request.pre.vmGeneration) && counter(request.pre.baseRevision) &&
         request.pre.baseRevision + 1 < Number.MAX_SAFE_INTEGER && request.schemaVersion === 1 &&
-        stamp(request.stamp) && request.payload instanceof ArrayBuffer && typeof request.backupDue === 'boolean', 'commit-request')
+        stamp(request.stamp) && request.payload instanceof ArrayBuffer &&
+        record(request.backupPolicy, ['eligible', 'everyNCommits', 'minIntervalMs', 'retry']) &&
+        typeof request.backupPolicy.eligible === 'boolean' && typeof request.backupPolicy.retry === 'boolean' &&
+        counter(request.backupPolicy.everyNCommits) && request.backupPolicy.everyNCommits > 0 &&
+        counter(request.backupPolicy.minIntervalMs), 'commit-request')
       check(request.payload.byteLength <= this.stateMaxBytes, 'payload-size')
       let pre: CommitPrecondition = {
         appId: request.pre.appId, vmGeneration: request.pre.vmGeneration, baseRevision: request.pre.baseRevision
       }
       let owned: CommitTaskRequest = {
         operationId: id, pre: pre, schemaVersion: request.schemaVersion,
-        stamp: request.stamp, payload: request.payload.slice(0), backupDue: request.backupDue
+        stamp: request.stamp, payload: request.payload.slice(0), backupPolicy: {
+          eligible: request.backupPolicy.eligible, everyNCommits: request.backupPolicy.everyNCommits,
+          minIntervalMs: request.backupPolicy.minIntervalMs, retry: request.backupPolicy.retry
+        }
       }
       let reply = await this.enqueue({ operationId: id, kind: 'commit', commit: owned })
       return { operationId: id, result: reply.result as CommitResult }

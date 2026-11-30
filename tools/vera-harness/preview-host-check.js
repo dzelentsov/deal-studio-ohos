@@ -617,7 +617,8 @@ for (const refreshDelta of [0, 10]) test('idle cached persistent actor reloads s
   assert.equal(loaded.kind, 'READY')
   const committed = await finish(storage.commit({ operationId: 'external-widget', pre: {
     appId: persistKey, vmGeneration: loaded.header.vmGeneration, baseRevision: loaded.header.revision
-  }, schemaVersion: 1, stamp: program.stamp, payload: new TextEncoder().encode(externalEncoded).buffer, backupDue: false }))
+  }, schemaVersion: 1, stamp: program.stamp, payload: new TextEncoder().encode(externalEncoded).buffer,
+    backupPolicy: { eligible: false, everyNCommits: 10, minIntervalMs: 60000, retry: false } }))
   assert.equal(committed.result.status, 'COMMITTED')
   await finish(storage.close())
   assert.equal(await finish(store.loadState(projectId, 'version', program.stamp)), externalEncoded)

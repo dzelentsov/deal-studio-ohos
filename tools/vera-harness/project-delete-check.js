@@ -495,6 +495,7 @@ const atomicTargets = [
       const store = new ProjectStore(); store.init('/fixture/files')
       memory.file(this.path, format.assembleStateFile({appId: 'target/v0', schemaVersion: 1,
         vmGeneration: 1, revision: 1, stamp: 'new-stamp'}, JSON.stringify(this.before)))
+      memory.file(this.path + '.bak', memory.entries.get(this.path))
       const guard = new V.VirtualMachine(new V.BytecodeModule([], []), new V.EmptyHostEnvironment(), 0,
         {now: () => 10000, deadlineMs: 1000}, {journalMode: 'JOURNAL'})
       const manager = new StateManager({appId: 'target/v0', stamp: 'new-stamp', mode: 'LIVE_PERSISTENT',
@@ -724,8 +725,14 @@ function recoveryLifecycle(f, options = {}) {
     fenceAllAdmissions() {
       events.push('removal-fence')
       return {
-        async quiesceActorsAndFinalSave() { events.push('removal-quiesce') },
-        async drainAllCallersAndStorage() { events.push('removal-drain') },
+        async quiesceActorsAndFinalSave() {
+          events.push('removal-quiesce')
+          if (options.removalQuiesce) await options.removalQuiesce()
+        },
+        async drainAllCallersAndStorage() {
+          events.push('removal-drain')
+          if (options.removalDrain) await options.removalDrain()
+        },
         release(outcome) { events.push(outcome) }
       }
     },
@@ -967,23 +974,257 @@ check('host registration cannot join an active or failed recovery without its fe
   assert.throws(() => f.store.registerStateLifecycle(host), /registration fenced/)
 })
 
-for (const removal of ['clearState', 'deleteVersion', 'deleteProject']) {
-  check(removal + ' reserves before recovery and drains the rejected activation without deadlock', async () => {
-    const f = fixture(), gate = deferred()
-    const lifecycle = recoveryLifecycle(f)
-    const activation = f.store.trackStateActivation('target/v0', async owner => {
-      await gate.promise
-      await assert.rejects(f.store.withExclusiveStateRecovery('target/v0', owner, async () => {
-        assert.fail('Removal wins')
-      }), /fenced/)
-    })
-    const removing = f.store[removal]('target', 'v0')
-    assert.equal(lifecycle.events[0], 'removal-fence')
-    gate.resolve(); await activation; await removing
-    assert.equal(lifecycle.events.some(event => Array.isArray(event)), false)
-    assert.equal(lifecycle.events.includes('removal-drain'), true)
+function removalRaceCheck(name, run) {
+  check(name, async () => {
+    let timer
+    try {
+      await Promise.race([run(), new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Removal race timed out: ' + name)), 5000)
+      })])
+    } finally { clearTimeout(timer) }
   })
 }
+
+const removalRaces = [
+  {name: 'clearState', method: 'clearState', versions: 2, outcome: 'CLEARED'},
+  {name: 'deleteVersion', method: 'deleteVersion', versions: 2, outcome: 'VERSION_DELETED'},
+  {name: 'deleteProject', method: 'deleteProject', versions: 2, outcome: 'PROJECT_DELETED'},
+  {name: 'last-version deletion', method: 'deleteVersion', versions: 1, outcome: 'PROJECT_DELETED'}
+]
+const removalOutcomes = events => events.filter(event =>
+  ['CLEARED', 'VERSION_DELETED', 'PROJECT_DELETED', 'FAILED'].includes(event))
+
+for (const removal of removalRaces) {
+  removalRaceCheck(removal.name + ' drains escaped recovery cancellation and all peers before cleanup', async () => {
+    const f = fixture(removal.versions), gate = deferred(), peerGate = deferred(), hostGate = deferred()
+    const before = f.snapshot(), index = f.entries.get(indexPath), other = f.snapshot(root + '/' + f.other.id)
+    const sibling = f.snapshot(projectDir).filter(([name]) => name.includes('/v1.'))
+    const lifecycle = recoveryLifecycle(f)
+    const host = recoveryLifecycle(f, {removalDrain: () => hostGate.promise})
+    const cached = f.store.summaryOf(f.project)
+    const peer = f.store.trackStateOperation('target/v0', () => peerGate.promise)
+    let entered = false, settled = false
+    const activation = f.store.trackStateActivation('target/v0', async owner => {
+      await gate.promise
+      return f.store.withExclusiveStateRecovery('target/v0', owner, async () => { entered = true })
+    })
+    const cancelled = assert.rejects(activation, /Project state admission fenced: target\/v0/)
+    const removing = f.store[removal.method]('target', 'v0').then(result => { settled = true; return result })
+    assert.equal(lifecycle.events[0], 'removal-fence')
+    assert.throws(() => f.store.assertStateAdmission('target/v0'), /fenced/)
+    f.store.assertStateAdmission('target-copy/v0')
+    if (removal.method !== 'clearState') assert.throws(() => f.store.assertStateAdmission('target/v1'), /fenced/)
+    gate.resolve(); await cancelled; await recoveryTick()
+    assert.equal(settled, false, 'A cancelled activation must not bypass a tracked peer')
+    assert.deepEqual(mutations(f), [])
+    assert.deepEqual(f.snapshot(), before)
+    peerGate.resolve(); await peer; await recoveryTick()
+    assert.equal(settled, false, 'A cancelled activation must not bypass host storage drain')
+    assert(host.events.includes('removal-drain'))
+    assert.deepEqual(mutations(f), [])
+    assert.deepEqual(f.snapshot(), before)
+    hostGate.resolve()
+    assert.equal(await removing, removal.method === 'deleteVersion' ? removal.versions === 1 : undefined)
+    assert.equal(entered, false)
+    for (const current of [lifecycle, host]) {
+      assert.deepEqual(current.events, ['removal-fence', 'removal-quiesce', 'removal-drain', removal.outcome])
+      assert.deepEqual(removalOutcomes(current.events), [removal.outcome])
+    }
+    if (removal.outcome === 'PROJECT_DELETED') {
+      assert.deepEqual(deletionCalls(f), expectedDeletion(removal.versions))
+      deleted(f, other)
+      assert.throws(() => f.store.assertStateAdmission('target/v1'), /fenced/)
+    } else {
+      const removed = [projectDir + '/v0.state.json']
+      if (removal.outcome === 'VERSION_DELETED') removed.push(projectDir + '/v0.json')
+      assert.deepEqual(f.snapshot(), before.filter(([name]) => !removed.includes(name)))
+      assert.deepEqual(f.calls.filter(call => call.method === 'unlink').map(call => call.path), removed)
+      assert.deepEqual(indexCalls(f), [])
+      preserved(f, index, other)
+      assert.deepEqual(f.snapshot(projectDir).filter(([name]) => name.includes('/v1.')), sibling)
+      assert.equal(await f.store.trackStateOperation('target/v1', async () => 'sibling admitted'), 'sibling admitted')
+    }
+    if (removal.outcome === 'CLEARED') {
+      assert.strictEqual(f.store.summaryOf(f.project), cached)
+      assert.equal(await f.store.trackStateActivation('target/v0', async () => 'reopened'), 'reopened')
+    } else {
+      assert.throws(() => f.store.assertStateAdmission('target/v0'), /fenced/)
+      assert.notStrictEqual(f.store.summaryOf(f.project), cached)
+    }
+    assert.equal(f.store.summaryOf(f.project).versions,
+      removal.outcome === 'CLEARED' ? 2 : removal.outcome === 'VERSION_DELETED' ? 1 : 0)
+  })
+
+  for (const failure of ['activation error', 'forged cancellation message', 'uncertain activation error',
+    'tracked operation', 'tracked cancellation marker', 'lifecycle quiesce', 'lifecycle drain']) {
+    removalRaceCheck(removal.name + ' fails closed on ' + failure + ' alongside removal cancellation', async () => {
+      const f = fixture(removal.versions), gate = deferred(), peerGate = deferred(), hostGate = deferred()
+      const before = f.snapshot(), index = f.entries.get(indexPath), other = f.snapshot(root + '/' + f.other.id)
+      const cached = f.store.summaryOf(f.project)
+      const activationFails = ['activation error', 'forged cancellation message', 'uncertain activation error'].includes(failure)
+      const peerFails = failure === 'tracked operation' || failure === 'tracked cancellation marker'
+      let error = new Error(failure === 'forged cancellation message' ?
+        'Project state admission fenced: target/v0' : failure)
+      if (failure === 'uncertain activation error') {
+        const {StateIoError} = load('../runtime/StateIo', {}, console)
+        error = new StateIoError('STATE_COMMIT_UNCERTAIN', 'activation')
+      }
+      let cancellation, entered = false, settled = false
+      const lifecycle = recoveryLifecycle(f, {
+        removalQuiesce: async () => { if (failure === 'lifecycle quiesce') throw error },
+        removalDrain: async () => { if (failure === 'lifecycle drain') throw error }
+      })
+      const host = recoveryLifecycle(f, failure === 'lifecycle drain' ?
+        {removalDrain: () => hostGate.promise} : {removalQuiesce: () => hostGate.promise})
+      const peer = f.store.trackStateOperation('target/v0', () => peerGate.promise)
+      const peerFinished = peerFails ? assert.rejects(peer, caught => caught === error) : peer
+      const activation = f.store.trackStateActivation('target/v0', async owner => {
+        await gate.promise
+        try {
+          return await f.store.withExclusiveStateRecovery('target/v0', owner, async () => { entered = true })
+        } catch (marker) {
+          cancellation = marker
+          if (activationFails) throw error
+          throw marker
+        }
+      })
+      const activationFinished = assert.rejects(activation, caught => {
+        assert.match(cancellation.message, /^Project state admission fenced: target\/v0$/)
+        assert.strictEqual(caught, activationFails ? error : cancellation)
+        if (activationFails) assert.notStrictEqual(error, cancellation)
+        return true
+      })
+      let siblingFinished
+      if (activationFails && removal.method !== 'clearState') {
+        const sibling = f.store.trackStateActivation('target/v1', async owner => {
+          await gate.promise
+          return f.store.withExclusiveStateRecovery('target/v1', owner, async () => { entered = true })
+        })
+        siblingFinished = assert.rejects(sibling, /Project state admission fenced: target\/v1/)
+      }
+      const removing = f.store[removal.method]('target', 'v0')
+      const failed = assert.rejects(removing, caught => caught === error).then(() => { settled = true })
+      gate.resolve(); await activationFinished; await siblingFinished; await recoveryTick()
+      assert.equal(settled, false)
+      assert.deepEqual(mutations(f), [])
+      assert.deepEqual(f.snapshot(), before)
+      if (failure === 'tracked cancellation marker') error = cancellation
+      if (peerFails) peerGate.reject(error)
+      else peerGate.resolve()
+      await peerFinished; await recoveryTick()
+      assert.equal(settled, false, 'Failure must still drain every lifecycle peer')
+      assert.deepEqual(mutations(f), [])
+      assert.deepEqual(f.snapshot(), before)
+      hostGate.resolve(); await failed
+      assert.equal(entered, false)
+      for (const current of [lifecycle, host]) {
+        assert.deepEqual(current.events, ['removal-fence', 'removal-quiesce', 'removal-drain', 'FAILED'])
+        assert.deepEqual(removalOutcomes(current.events), ['FAILED'])
+      }
+      assert.deepEqual(mutations(f), [], 'Only the captured activation cancellation may be ignored')
+      assert.deepEqual(f.snapshot(), before, 'No cleanup or metadata publication after a drain failure')
+      preserved(f, index, other)
+      assert.strictEqual(f.store.summaryOf(f.project), cached)
+      assert.throws(() => f.store.assertStateAdmission('target/v0'), /fenced/)
+      if (removal.method === 'clearState') f.store.assertStateAdmission('target/v1')
+      else assert.throws(() => f.store.assertStateAdmission('target/v1'), /fenced/)
+      f.store.assertStateAdmission('target-copy/v0')
+      let admitted = false
+      await assert.rejects(f.store.trackStateOperation('target/v0', async () => { admitted = true }), /fenced/)
+      await assert.rejects(f.store[removal.method]('target', 'v0'), /fenced/)
+      assert.equal(admitted, false)
+      assert.deepEqual(mutations(f), [])
+      assert.deepEqual(f.snapshot(), before)
+    })
+  }
+}
+
+removalRaceCheck('synchronous removal fence reentry propagates the stable owner cancellation and permits deletion', async () => {
+  const f = fixture(), activationGate = deferred(), hostGate = deferred()
+  const before = f.snapshot(), other = f.snapshot(root + '/' + f.other.id)
+  const lifecycle = recoveryLifecycle(f, {removalDrain: () => hostGate.promise})
+  let token, first, repeated, entered = false, marker
+  const activation = f.store.trackStateActivation('target/v0', owner => {
+    token = owner
+    return activationGate.promise
+  })
+  f.store.registerStateLifecycle({
+    fenceAllAdmissions() {
+      const recover = () => f.store.withExclusiveStateRecovery('target/v0', token, async () => { entered = true })
+      first = recover()
+      repeated = recover()
+      activationGate.resolve(first)
+      return {async quiesceActorsAndFinalSave() {}, async drainAllCallersAndStorage() {}, release() {}}
+    }
+  })
+  const cancelled = assert.rejects(activation, caught => caught === marker)
+  const removing = f.store.deleteProject('target')
+  assert(first instanceof Promise, 'Recovery must be requested synchronously from the fence')
+  await Promise.all([
+    assert.rejects(first, caught => {
+      marker = caught
+      assert.match(marker.message, /^Project state admission fenced: target\/v0$/)
+      return true
+    }),
+    assert.rejects(repeated, caught => caught === marker),
+    cancelled
+  ])
+  await recoveryTick()
+  assert.equal(entered, false)
+  assert.deepEqual(mutations(f), [])
+  assert.deepEqual(f.snapshot(), before)
+  hostGate.resolve(); await removing
+  assert.deepEqual(lifecycle.events, ['removal-fence', 'removal-quiesce', 'removal-drain', 'PROJECT_DELETED'])
+  assert.deepEqual(deletionCalls(f), expectedDeletion(2))
+  deleted(f, other)
+})
+
+removalRaceCheck('project removal rejects a sibling activation substituting another activation cancellation', async () => {
+  const f = fixture(), gate = deferred(), firstMarker = deferred(), peerGate = deferred()
+  const before = f.snapshot(), index = f.entries.get(indexPath), other = f.snapshot(root + '/' + f.other.id)
+  const cached = f.store.summaryOf(f.project), lifecycle = recoveryLifecycle(f)
+  let marker, siblingMarker, entered = false, settled = false
+  const first = f.store.trackStateActivation('target/v0', async owner => {
+    await gate.promise
+    try {
+      return await f.store.withExclusiveStateRecovery('target/v0', owner, async () => { entered = true })
+    } catch (marker) {
+      firstMarker.resolve(marker)
+      throw marker
+    }
+  })
+  const sibling = f.store.trackStateActivation('target/v1', async owner => {
+    await gate.promise
+    try {
+      return await f.store.withExclusiveStateRecovery('target/v1', owner, async () => { entered = true })
+    } catch (marker) {
+      siblingMarker = marker
+      throw await firstMarker.promise
+    }
+  })
+  const firstFailed = assert.rejects(first, caught => caught === marker)
+  const siblingFailed = assert.rejects(sibling, caught => caught === marker)
+  const peer = f.store.trackStateOperation('target/v1', () => peerGate.promise)
+  const failed = assert.rejects(f.store.deleteProject('target'), caught => caught === marker)
+    .then(() => { settled = true })
+  gate.resolve(); marker = await firstMarker.promise
+  await Promise.all([firstFailed, siblingFailed]); await recoveryTick()
+  assert.notStrictEqual(siblingMarker, marker)
+  assert.match(marker.message, /^Project state admission fenced: target\/v0$/)
+  assert.match(siblingMarker.message, /^Project state admission fenced: target\/v1$/)
+  assert.equal(settled, false, 'Marker substitution must still drain peers')
+  assert.deepEqual(mutations(f), [])
+  assert.deepEqual(f.snapshot(), before)
+  peerGate.resolve(); await peer; await failed
+  assert.equal(entered, false)
+  assert.deepEqual(lifecycle.events, ['removal-fence', 'removal-quiesce', 'removal-drain', 'FAILED'])
+  assert.deepEqual(mutations(f), [])
+  assert.deepEqual(f.snapshot(), before)
+  preserved(f, index, other)
+  assert.strictEqual(f.store.summaryOf(f.project), cached)
+  for (const appId of ['target/v0', 'target/v1']) assert.throws(() => f.store.assertStateAdmission(appId), /fenced/)
+  f.store.assertStateAdmission('target-copy/v0')
+})
 
 ;(async () => {
   let failed = 0

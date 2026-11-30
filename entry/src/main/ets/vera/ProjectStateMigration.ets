@@ -71,6 +71,12 @@ interface ProjectStateActivation {
   appId: string
   pending: Promise<void>
   recoveryStarted: boolean
+  removalCancellation: Error | null
+}
+
+interface ProjectStateRemovalOperation {
+  pending: Promise<void>
+  activation: ProjectStateActivation | null
 }
 
 class ProjectStateAggregateRecoveryBarrier implements ProjectStateRecoveryBarrier {
@@ -285,12 +291,13 @@ export class ProjectStateMigration {
   withExclusiveStateRecovery<T>(appId: string, owner: ProjectStateRecoveryOwner,
       operation: (scope: ProjectStateRecoveryScope) => Promise<T>): Promise<T> {
     try {
-      this.assertStateAdmission(appId)
       let activation = this.activations.get(owner)
       if (activation === undefined || activation.appId !== appId || activation.recoveryStarted ||
           this.activationOwners.get(appId) !== owner || !this.pending.get(appId)?.has(activation.pending)) {
         throw new Error('Invalid project state recovery owner: ' + appId)
       }
+      if (activation.removalCancellation !== null) { throw activation.removalCancellation }
+      this.assertStateAdmission(appId)
       activation.recoveryStarted = true
       this.recoveringApps.add(appId)
       if (this.lifecycle.fenceRecoveryAdmissions === undefined) {
@@ -348,7 +355,7 @@ export class ProjectStateMigration {
       if (accepted.size === 0) { this.pending.delete(appId) }
     }
     if (owner !== undefined) {
-      this.activations.set(owner, { appId: appId, pending: tracked, recoveryStarted: false })
+      this.activations.set(owner, { appId: appId, pending: tracked, recoveryStarted: false, removalCancellation: null })
     }
     let finish = (): void => {
       settle()
@@ -485,20 +492,28 @@ export class ProjectStateMigration {
         this.clearingApps.add(appId)
       }
       let lifecycleScope: ProjectStateScope = { projectId: scope.projectId, versionId: scope.versionId }
-      let barrier = this.lifecycle.fenceAllAdmissions(lifecycleScope)
-      let accepted: Promise<void>[] = []
+      let accepted: ProjectStateRemovalOperation[] = []
       this.pending.forEach((operations: Set<Promise<void>>, key: string): void => {
         if (scope.versionId === undefined ? key.startsWith(scope.projectId + '/') : key === appId) {
-          operations.forEach((operation: Promise<void>): void => { accepted.push(operation) })
+          let owner = this.activationOwners.get(key)
+          let activation = owner === undefined ? undefined : this.activations.get(owner)
+          operations.forEach((operation: Promise<void>): void => {
+            let cancelled = activation !== undefined && activation.pending === operation && !activation.recoveryStarted ? activation : null
+            if (cancelled !== null) {
+              cancelled.removalCancellation = new Error('Project state admission fenced: ' + key)
+            }
+            accepted.push({ pending: operation, activation: cancelled })
+          })
         }
       })
+      let barrier = this.lifecycle.fenceAllAdmissions(lifecycleScope)
       return this.finishRemoval(scope, outcome, publish, barrier, accepted, deletedVersionId, resolveOutcome, metadataRemoval)
     } catch (error) { return Promise.reject(error) }
   }
 
   private async finishRemoval(scope: ProjectStateScope, outcome: ProjectRemovalOutcome,
       publish: () => void, barrier: ProjectStateRemovalBarrier,
-      accepted: Promise<void>[], deletedVersionId: string,
+      accepted: ProjectStateRemovalOperation[], deletedVersionId: string,
       resolveOutcome?: () => ProjectRemovalOutcome, metadataRemoval?: ProjectMetadataRemoval): Promise<void> {
     let key = this.removalKey(scope, outcome, deletedVersionId)
     let requestedOutcome = outcome
@@ -511,7 +526,12 @@ export class ProjectStateMigration {
         if (!failed) { failure = error as Error; failed = true }
       }
     }
-    let pending = accepted.map((operation: Promise<void>): Promise<void> => settle(() => operation))
+    let pending = accepted.map((operation: ProjectStateRemovalOperation): Promise<void> => settle(async (): Promise<void> => {
+      try { await operation.pending }
+      catch (error) {
+        if (operation.activation === null || error !== operation.activation.removalCancellation) { throw error as Error }
+      }
+    }))
     try {
       await settle(() => barrier.quiesceActorsAndFinalSave())
       await Promise.all(pending)

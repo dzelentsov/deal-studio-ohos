@@ -35,6 +35,24 @@ const filesystem = new Proxy(worker.filesystem, { get(target, key) {
   if (key === 'statSync') return file => worker.workerActive() ? target.statSync(file) : worker.memory.statSync(file)
   return target[key]
 } })
+const projectFilesystem = new Proxy(filesystem, { get(target, key) {
+  if (key === 'openSync') return (file, flags) => {
+    assert(!worker.workerActive())
+    assert(!file.includes('.state.') && /\.json(?:\.|$)/.test(file))
+    return worker.memory.openSync(file, flags)
+  }
+  if (key === 'writeSync') return (fd, text) => {
+    assert(!worker.workerActive())
+    const data = new TextEncoder().encode(text)
+    return worker.memory.writeSync(fd, data.buffer, { offset: 0, length: data.byteLength })
+  }
+  if (['closeSync', 'renameSync', 'unlinkSync', 'listFileSync'].includes(key)) return (...args) => {
+    assert(!worker.workerActive())
+    if (key !== 'closeSync') assert(args.every(file => !file.includes('.state.')))
+    return worker.memory[key](...args)
+  }
+  return target[key]
+} })
 const executeWorker = worker.taskpool.execute.bind(worker.taskpool)
 worker.taskpool.execute = (task, priority) => {
   records.push({ type: 'task-submit', request: structuredClone(task.args[2]) })
@@ -74,7 +92,7 @@ function load(file) {
   const module = { exports: {} }
   cache.set(file, module)
   const importer = name => {
-    if (name === '@kit.CoreFileKit') return { fileIo: filesystem }
+    if (name === '@kit.CoreFileKit') return { fileIo: file === path.join(root, 'vera/ProjectStore.ets') ? projectFilesystem : filesystem }
     if (name === '@ohos.fileio') return { default: worker.legacyFilesystem }
     if (name === '@kit.BasicServicesKit') return { systemDateTime: {
       TimeType: { STARTUP: 0 }, getUptime: () => now
@@ -1007,8 +1025,11 @@ for (const invalid of ['missing', 'malformed', 'wrong-stamp', 'invalid-tuple']) 
     accepted(post(h, a, 'add', 1, { persist: true }))
     accepted(post(h, a, 'add', 3))
     await finish(h.release(a))
-    if (invalid === 'missing') disk.delete(stateFile())
-    else if (invalid === 'malformed') disk.set(stateFile(), '{broken')
+    if (invalid === 'missing') {
+      assert(disk.has(stateFile() + '.bak'))
+      disk.delete(stateFile())
+      disk.delete(stateFile() + '.bak')
+    } else if (invalid === 'malformed') disk.set(stateFile(), '{broken')
     else if (invalid === 'wrong-stamp') external(programs.newer, encoded(99))
     else disk.set(stateFile(), JSON.stringify({ stamp: programs.basic.stamp, value: ['unknown'] }))
     const saved = disk.get(stateFile())
@@ -3754,6 +3775,130 @@ test('recovery discards queued promotion and replacement targets behind the init
     initiator.callbacks.recoveryOwner(null)
   }
 })
+
+for (const removal of ['clearState', 'deleteVersion']) {
+  test('real actor pending initial LOST load drains cancellation during ' + removal, async () => {
+    assert.equal(store.constructor.name, 'ProjectStore')
+    const project = store.createProject('Pending activation removal', '')
+    now++
+    const version = await finish(store.createVersion(project.id,
+      fixture({ init: `sdk.call("${target}", [], "answered");` }), programs.initEffect.vbc2, 'target'))
+    now++
+    const sibling = await finish(store.createVersion(project.id, fixture(), programs.basic.vbc2, 'sibling'))
+    const key = project.id + '/' + version.id, siblingKey = project.id + '/' + sibling.id
+    const metadataFile = '/host-fixture/vera/' + project.id + '/' + version.id + '.json'
+    const siblingMetadataFile = '/host-fixture/vera/' + project.id + '/' + sibling.id + '.json'
+    const metadata = disk.get(metadataFile), siblingMetadata = disk.get(siblingMetadataFile)
+    assert.equal(store.summaryOf(project).versions, 2)
+    const h = host(), p = probe(), q = probe()
+    const b = await acquire(h, q, programs.basic, persistent(siblingKey))
+    accepted(post(h, b, 'add', 8, { persist: true }))
+    assert.equal((await snapshot(h, b)).n, 9)
+    const siblingState = disk.get(stateFile(siblingKey))
+    disk.set(stateFile(key), '{broken-main')
+    disk.set(stateFile(key) + '.bak', '{broken-backup')
+    p.reset()
+    worker.taskpool.plans.push({ hold: true })
+    const opening = watch(h.acquire('', programs.initEffect, persistent(key), p.subscriber))
+    let initialLoad
+    await until(() => {
+      initialLoad = worker.taskpool.executions.find(entry => !entry.finished &&
+        entry.args[2].kind === 'load' && entry.args[2].appId === key)
+      return initialLoad !== undefined
+    })
+    const record = h.registry.get(key), actor = record.actor
+    assert.equal(actor.constructor.name, 'AppActor')
+    assert.equal(record.current.kind, 'INITIALIZE')
+    assert.notEqual(record.recoveryOwner, null)
+    assert.equal(opening.done, false)
+    assert.equal(initialLoad.started, false)
+    const removing = watch(store[removal](project.id, version.id))
+    assert.equal(record.fenced, true)
+    assert.throws(() => store.assertStateAdmission(key), /fenced/)
+    if (removal === 'deleteVersion') assert.throws(() => store.assertStateAdmission(siblingKey), /fenced/)
+    else assert.doesNotThrow(() => store.assertStateAdmission(siblingKey))
+    await microtasks()
+    assert.equal(removing.done, false)
+    assert.equal(opening.done, false)
+    assert.equal(disk.get(stateFile(key)), '{broken-main')
+    assert.equal(disk.get(stateFile(key) + '.bak'), '{broken-backup')
+    assert.equal(disk.get(metadataFile), metadata)
+    assert.equal(records.some(event => event.type === 'task-submit' && event.request.scope), false)
+    worker.taskpool.finish(initialLoad)
+    await rejects(opening)
+    const loaded = records.filter(event => event.type === 'task-result' && event.reply.load)
+    assert.equal(loaded.length, 1)
+    assert.equal(loaded[0].reply.load.kind, 'LOST')
+    const lock = stateFile(key) + '.commit.lock'
+    const lockNode = worker.memory.nodes.get(lock)
+    assert(lockNode)
+    assert.equal(await finish(removing), removal === 'deleteVersion' ? false : undefined)
+    await finish(h.whenIdle())
+    await microtasks()
+    flush()
+    assert.equal(record.destroyed, true)
+    assert.equal(record.current, null)
+    assert.equal(record.recoveryOwner, null)
+    assert.equal(record.leases.size, 0)
+    assert.equal(actor.ready(), false)
+    assert.equal(actor.closureConfirmed(), true)
+    assert.equal(h.records.has(record), false)
+    assert.equal(h.registry.has(key), false)
+    assert.equal([...h.leases.values()].some(lease => lease.record === record), false)
+    assert.equal(disk.has(stateFile(key)), false)
+    assert.equal(disk.has(stateFile(key) + '.bak'), false)
+    assert.equal(worker.memory.nodes.get(lock), lockNode)
+    assert.equal(lockNode.owner, null)
+    assert.equal(worker.memory.fds.size, 0)
+    assert([...worker.memory.nodes.values()].every(node => node.owner === null))
+    const cleanup = records.filter(event => event.type === 'task-submit' && event.request.scope)
+    assert.deepEqual(cleanup.map(event => event.request.scope), [{ projectId: project.id, versionId: version.id }])
+    assert.equal(records.filter(event => event.type === 'task-result' && event.reply.result?.status === 'REMOVED').length, 1)
+    assert.deepEqual(records.filter(event => event.type === 'task-submit' && event.request.appId === key)
+      .map(event => event.request.kind), ['load'])
+    assert.equal(records.some(event => event.type === 'task-submit' && event.request.kind === 'recoverLost'), false)
+    assert.equal(count('quarantine'), 0)
+    assert.equal(count('save-attempt') + count('save') + count('publication'), 0)
+    assert.equal(p.frames.length + p.snapshots.length + p.effects.length + p.saved.length + p.handles.length, 0)
+    assert.equal(p.errors.some(error => error.message === 'STATE_RECOVERY'), false)
+    assert.equal(store.getProject(project.id).id, project.id)
+    assert.equal(disk.get(siblingMetadataFile), siblingMetadata)
+    assert.equal(disk.get(stateFile(siblingKey)), siblingState)
+    assert.doesNotThrow(() => store.assertStateAdmission(siblingKey))
+    if (removal === 'deleteVersion') {
+      assert.equal(store.getVersion(project.id, version.id), null)
+      assert.equal(disk.has(metadataFile), false)
+      assert.deepEqual(store.listVersions(project.id).map(item => item.id), [sibling.id])
+      assert.equal(store.summaryOf(project).versions, 1)
+      assert.throws(() => store.assertStateAdmission(key), /fenced/)
+      await rejects(h.acquire('', programs.initEffect, persistent(key), p.subscriber))
+      rejected(post(h, b))
+      assert.equal(h.registry.has(siblingKey), false)
+    } else {
+      assert.equal(disk.get(metadataFile), metadata)
+      assert.equal(store.getVersion(project.id, version.id).id, version.id)
+      assert.equal(store.listVersions(project.id).length, 2)
+      assert.equal(store.summaryOf(project).versions, 2)
+      assert.doesNotThrow(() => store.assertStateAdmission(key))
+      accepted(post(h, b, 'add', 0))
+      assert.equal((await snapshot(h, b)).n, 9)
+      await finish(h.release(b))
+    }
+    const r = probe(), c = await acquire(h, r, programs.basic, persistent(siblingKey))
+    assert.equal((await snapshot(h, c)).n, 9)
+    accepted(post(h, c, 'add', 2))
+    assert.equal((await snapshot(h, c)).n, 11)
+    assert.equal(r.errors.some(error => error.message === 'STATE_RECOVERY'), false)
+    if (removal === 'clearState') {
+      const fresh = probe(), a = await acquire(h, fresh, programs.basic, persistent(key))
+      assert.equal((await snapshot(h, a)).n, 1)
+      assert.equal(fresh.errors.some(error => error.message === 'STATE_RECOVERY'), false)
+    }
+    assert.equal(p.frames.length + p.snapshots.length + p.effects.length + p.saved.length + p.handles.length, 0)
+    assert.equal(p.errors.some(error => error.message === 'STATE_RECOVERY'), false)
+    assert.equal(count('quarantine'), 0)
+  })
+}
 
 test('real actor recovery waits for independent busy ephemeral work and discards its queued promotion', async () => {
   const { actors, factory } = delayedActors()

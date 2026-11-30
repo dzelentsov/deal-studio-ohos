@@ -942,7 +942,7 @@ function externalGraphChecks() {
         throw failure(error, 'project-open', 'STATE_UNAVAILABLE')
       } finally { closeQuietly(file) }
     }`)
-    pinMember(ioFile, 'StateIo', 'readFile', `private readFile(path: string, appId: string, stage: string): FileRead {
+    pinMember(ioFile, 'StateIo', 'readFile', `private readFile(path: string, appId: string, stage: string, includeMtime: boolean = false): FileRead {
       let file: fs.File | null = null
       try {
         try { file = fs.openSync(path, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW) }
@@ -955,7 +955,14 @@ function externalGraphChecks() {
         if (fileSize(file, stage) !== size) { throw new StateIoError('STATE_CORRUPTED', stage + '-changed') }
         let text = strictUtf8(bytes, stage)
         let data = validateStateFile(text, appId, STATE_SCHEMA_VERSION)
-        return { kind: 'VALID', text: text, data: data }
+        let mtimeMs: number | undefined
+        if (includeMtime) {
+          try {
+            let mtime = fs.statSync(file.fd).mtime
+            if (typeof mtime === 'number') { mtimeMs = mtime * 1000 }
+          } catch (error) { throw failure(error, stage + '-mtime', 'STATE_READ_FAILED') }
+        }
+        return { kind: 'VALID', text: text, data: data, mtimeMs: mtimeMs }
       } catch (error) {
         let issue = failure(error, stage, 'STATE_READ_FAILED')
         return { kind: issue.code === 'STATE_CORRUPTED' ? 'CORRUPT' : 'IO', error: issue }
@@ -1441,7 +1448,7 @@ function externalGraphChecks() {
         let id = ''
         let reserved = false
         try {
-          check(record(request, ['operationId', 'pre', 'schemaVersion', 'stamp', 'payload', 'backupDue']), 'commit-request')
+          check(record(request, ['operationId', 'pre', 'schemaVersion', 'stamp', 'payload', 'backupPolicy']), 'commit-request')
           id = typeof request.operationId === 'string' ? request.operationId : ''
           this.admit()
           this.reserve(id)
@@ -1449,14 +1456,21 @@ function externalGraphChecks() {
           check(record(request.pre, ['appId', 'vmGeneration', 'baseRevision']) && appId(request.pre.appId) &&
             counter(request.pre.vmGeneration) && counter(request.pre.baseRevision) &&
             request.pre.baseRevision + 1 < Number.MAX_SAFE_INTEGER && request.schemaVersion === 1 &&
-            stamp(request.stamp) && request.payload instanceof ArrayBuffer && typeof request.backupDue === 'boolean', 'commit-request')
+            stamp(request.stamp) && request.payload instanceof ArrayBuffer &&
+            record(request.backupPolicy, ['eligible', 'everyNCommits', 'minIntervalMs', 'retry']) &&
+            typeof request.backupPolicy.eligible === 'boolean' && typeof request.backupPolicy.retry === 'boolean' &&
+            counter(request.backupPolicy.everyNCommits) && request.backupPolicy.everyNCommits > 0 &&
+            counter(request.backupPolicy.minIntervalMs), 'commit-request')
           check(request.payload.byteLength <= this.stateMaxBytes, 'payload-size')
           let pre: CommitPrecondition = {
             appId: request.pre.appId, vmGeneration: request.pre.vmGeneration, baseRevision: request.pre.baseRevision
           }
           let owned: CommitTaskRequest = {
             operationId: id, pre: pre, schemaVersion: request.schemaVersion,
-            stamp: request.stamp, payload: request.payload.slice(0), backupDue: request.backupDue
+            stamp: request.stamp, payload: request.payload.slice(0), backupPolicy: {
+              eligible: request.backupPolicy.eligible, everyNCommits: request.backupPolicy.everyNCommits,
+              minIntervalMs: request.backupPolicy.minIntervalMs, retry: request.backupPolicy.retry
+            }
           }
           let reply = await this.enqueue({ operationId: id, kind: 'commit', commit: owned })
           return { operationId: id, result: reply.result as CommitResult }
@@ -1856,7 +1870,8 @@ function externalGraphChecks() {
   }
   const loadCheck = "check(appId(identity) && stamp(expectedStamp), 'load-request')"
   const hiddenCommit = `{ operationId: 'hidden', pre: { appId: identity, vmGeneration: 1, baseRevision: 0 },
-    schemaVersion: 1, stamp: expectedStamp, payload: new ArrayBuffer(0), backupDue: false }`
+    schemaVersion: 1, stamp: expectedStamp, payload: new ArrayBuffer(0),
+    backupPolicy: { eligible: false, everyNCommits: 10, minIntervalMs: 60000, retry: false } }`
   for (const expression of ['this.commit', '(this.commit)', 'this.commit!', '(this.commit)!']) {
     rejectPinnedMutation('load hidden commit ' + expression, 'runtime/StateIoTaskPool.ets', loadCheck,
       loadCheck + `; await ${expression}(${hiddenCommit});`)
@@ -1874,7 +1889,7 @@ function externalGraphChecks() {
   for (const [file, anchor, addition] of [
     ['runtime/StateIo.ets', 'private paths(appId: string): StatePaths {', "this.loadMeasured(appId, 'p1');"],
     ['runtime/StateIo.ets', 'private checkRoot(): void {', "this.loadMeasured('real/app', 'p1');"],
-    ['runtime/StateIo.ets', 'private readFile(path: string, appId: string, stage: string): FileRead {', "this.loadMeasured(appId, 'p1');"],
+    ['runtime/StateIo.ets', 'private readFile(path: string, appId: string, stage: string, includeMtime: boolean = false): FileRead {', "this.loadMeasured(appId, 'p1');"],
     ['runtime/StateIo.ets', 'function readBytes(file: fs.File, size: number, stage: string): Uint8Array {', 'fs.unlinkSync("/fixture/files/vera/real/app.state.json");'],
     ['runtime/StateIo.ets', 'function strictUtf8(bytes: Uint8Array, stage: string): string {', 'fs.unlinkSync("/fixture/files/vera/real/app.state.json");'],
     ['runtime/StateIo.ets', 'function fileSize(file: fs.File, stage: string): number {', 'fs.unlinkSync("/fixture/files/vera/real/app.state.json");'],

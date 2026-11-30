@@ -136,8 +136,7 @@ export class StateManager implements StatePort {
     new Map<StateTurnSource, EffectCommitSample[]>()
   private lastCommit: number = 0
   private lastProbe: number = 0
-  private lastBackupAt: number = 0
-  private commitsSinceBackup: number = 0
+  private backupRetry: boolean = false
   private transientFailures: number = 0
   private needsReload: boolean = false
   private reloadAttempts: number = 0
@@ -886,7 +885,10 @@ export class StateManager implements StatePort {
       request = {
         operationId: this.nextId(), pre: { appId: this.appId, vmGeneration: this.generation, baseRevision: this.revision },
         schemaVersion: 1, stamp: this.stamp, payload: bytes.buffer as ArrayBuffer,
-        backupDue: this.policy.backupDue(reason, this.commitsSinceBackup, this.lastBackupAt, this.clock())
+        backupPolicy: {
+          eligible: this.policy.backupEligible(reason), everyNCommits: this.policy.backupEveryNCommits,
+          minIntervalMs: this.policy.backupMinIntervalMs, retry: this.backupRetry
+        }
       }
     } catch (_error) {
       this.fault('STATE_CORRUPTED', 'commit-preparation')
@@ -976,12 +978,8 @@ export class StateManager implements StatePort {
       this.memoryAccepted = false
       this.memoryAcceptedSince = 0
     }
-    if (result.backup === 'WRITTEN') {
-      this.commitsSinceBackup = 0
-      this.lastBackupAt = this.lastCommit
-    } else {
-      this.commitsSinceBackup++
-    }
+    if (result.backup === 'WRITTEN') { this.backupRetry = false }
+    else if (result.backup === 'FAILED') { this.backupRetry = true }
   }
 
   private recordEffectCommit(source: StateTurnSource, durationMs: number): void {
