@@ -4,11 +4,11 @@ import { AppNavigationSession, AppRouteParams } from '../vera/AppNavigation'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 import { refreshForms } from '../vera/FormUpdater'
 import { store } from '../vera/ProjectStore'
-import { formBindings } from '../vera/FormBindings'
+import { formBindings, refreshFormBindings } from '../vera/FormBindings'
 import { settings } from '../vera/SettingsStore'
 import { localJev } from '../vera/LocalJev'
 import { resetLogprobsProbe } from '../vera/JevProxy'
-import { requestCalendarPermissions, requestMicrophonePermission } from '../vera/VeraPermissions'
+import { AbilityContext, requestCalendarPermissions, requestMicrophonePermission } from '../vera/VeraPermissions'
 import { runProbe } from '../vera/IntentProbe'
 import { runSdkProbe, requestSdkSearch } from '../vera/VeraSdkProbe'
 import { requestBenchmark, runVmSafetyBenchmark } from '../vera/VeraSearchBenchmark'
@@ -84,6 +84,10 @@ export default class EntryAbility extends UIAbility {
     settings.init(this.context.filesDir)
     store.init(this.context.filesDir)
     formBindings.init(this.context.filesDir)
+    AbilityContext.value = this.context
+    refreshFormBindings(this.context).catch((e: Error): void => {
+      hilog.error(DOMAIN, 'VERA', 'Initial widget bindings refresh failed: ' + e.message)
+    })
     // Before anything can be generated or compiled: the vocabulary a program is
     // allowed to use must not change underneath a program that is being written.
     loadCatalogFile(this.context.filesDir)
