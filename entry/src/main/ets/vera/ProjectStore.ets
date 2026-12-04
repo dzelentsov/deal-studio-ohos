@@ -221,10 +221,36 @@ export class ProjectStore {
   private root: string = ''
   private migration: ProjectStateMigration | null = null
   private lifecycles: ProjectStateLifecycles = new ProjectStateLifecycles()
+  private liveVersionChanged: ((projectId: string) => void) | null = null
+  private liveVersionSelections: Map<string, string> = new Map<string, string>()
+
+  setLiveVersionChanged(listener: ((projectId: string) => void) | null): void {
+    this.liveVersionChanged = listener
+    this.liveVersionSelections = new Map<string, string>()
+  }
+
+  private captureLiveVersion(projectId: string): Version | null | undefined {
+    if (this.liveVersionChanged === null) { return undefined }
+    try { return this.getLatestVersion(projectId) } catch (_error) { return undefined }
+  }
+
+  private notifyLiveVersionChanged(projectId: string, previous: Version | null | undefined): void {
+    if (previous === undefined || this.liveVersionChanged === null) { return }
+    let latest = this.captureLiveVersion(projectId)
+    if (latest === undefined || latest === null ||
+        (previous !== null && previous.id === latest.id && previous.vbc2 === latest.vbc2)) { return }
+    this.emitLiveVersionChanged(projectId, latest)
+  }
+
+  private emitLiveVersionChanged(projectId: string, latest: Version): void {
+    this.liveVersionSelections.set(projectId, latest.id)
+    try { this.liveVersionChanged!(projectId) } catch (_error) {}
+  }
 
   init(filesDir: string): void {
     let root = filesDir + '/vera'
     if (this.root.length > 0 && this.root !== root) { throw new Error('Project state root already initialized') }
+    if (this.root !== root) { this.liveVersionSelections = new Map<string, string>() }
     this.root = root
     ensureDir(this.root)
   }
@@ -507,8 +533,10 @@ export class ProjectStore {
     obj['composition'] = v.composition
     if (v.metrics !== null) { obj['metrics'] = v.metrics }
     obj['createdAt'] = v.createdAt
+    let previous = this.captureLiveVersion(v.projectId)
     writeJson(this.versionPath(v.projectId, v.id), JSON.stringify(obj))
     this.summaries.delete(v.projectId)
+    this.notifyLiveVersionChanged(v.projectId, previous)
   }
 
   migrationMetadata(): ProjectMigrationMetadata {
@@ -538,6 +566,7 @@ export class ProjectStore {
   updateVersionVbc2(projectId: string, versionId: string, vbc2: string): void {
     let v = this.getVersion(projectId, versionId)
     if (v === null) { return }
+    let previous = this.captureLiveVersion(projectId)
     v!.vbc2 = vbc2
     let obj: Record<string, Object> = {}
     obj['id'] = v!.id
@@ -554,6 +583,9 @@ export class ProjectStore {
     if (v!.metrics !== null) { obj['metrics'] = v!.metrics! }
     obj['createdAt'] = v!.createdAt
     writeJson(this.versionPath(projectId, versionId), JSON.stringify(obj))
+    if (previous !== undefined && previous !== null && previous.id === versionId && previous.vbc2 !== vbc2) {
+      this.notifyLiveVersionChanged(projectId, previous)
+    }
   }
 
   canRetryProjectRemoval(projectId: string): boolean {
@@ -565,7 +597,26 @@ export class ProjectStore {
   }
 
   deleteVersion(projectId: string, versionId: string): Promise<boolean> {
-    return this.stateMigration().deleteVersion(projectId, versionId)
+    let selections: Map<string, string> | null = null
+    {
+      let previous = this.captureLiveVersion(projectId)
+      if (previous !== undefined) {
+        selections = this.liveVersionSelections
+        selections.set(projectId, previous === null ? '' : previous.id)
+      }
+    }
+    return this.stateMigration().deleteVersion(projectId, versionId).then((projectDeleted: boolean): boolean => {
+      if (selections !== null && selections === this.liveVersionSelections) {
+        if (projectDeleted) { selections.delete(projectId) }
+        else {
+          let latest = this.captureLiveVersion(projectId)
+          if (latest !== undefined && latest !== null && selections.get(projectId) !== latest.id) {
+            this.emitLiveVersionChanged(projectId, latest)
+          }
+        }
+      }
+      return projectDeleted
+    })
   }
 
   private metricNumber(obj: Record<string, Object>, key: string): number {

@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit'
 import { fileIo as fs } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
+import { BusinessError } from '@kit.BasicServicesKit'
 import {
   formRegistryRoot, formRegistryStat, readFormRegistryText,
   parseFormRegistry, parseFormSizes, validFormId, validFormProject, validFormDimension
@@ -43,7 +44,9 @@ function writerRoot(context: common.Context, formId: string): string {
   if (!validFormId(formId)) { throw new Error('Invalid form ID') }
   let root: string = formRegistryRoot(context.filesDir)
   try { fs.mkdirSync(root, true) }
-  catch (error) { throw error as Error }
+  catch (error) {
+    if ((error as BusinessError).code !== 13900015 || !fs.lstatSync(root).isDirectory()) { throw error as Error }
+  }
   return root
 }
 

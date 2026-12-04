@@ -90,7 +90,8 @@ export async function refreshFormBindings(context: common.Context,
     let infos: formInfo.RunningFormInfo[] = await formProvider.getPublishedRunningFormInfos()
     let running: string[] = infos.filter((info: formInfo.RunningFormInfo): boolean =>
       info.bundleName === context.applicationInfo.name && info.moduleName === 'entry' &&
-      info.abilityName === 'VeraFormAbility' && info.formName === 'live' && validFormId(info.formId))
+      info.abilityName === 'VeraFormAbility' &&
+      info.formName === 'live' && validFormId(info.formId))
       .map((info: formInfo.RunningFormInfo): string => info.formId)
     view.formsStatToken = reply.formsStatToken
     view.formSizesStatToken = reply.formSizesStatToken

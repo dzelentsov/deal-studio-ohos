@@ -1175,6 +1175,7 @@ async function updaterChecks(version, saved) {
       formsFor: projectId => Object.keys(entries).filter(id => entries[id].projectId === projectId),
       projectFor: id => entries[id]?.projectId || '', dimensionFor: id => entries[id]?.dimension || 2
     }
+    const {statePayloadBytes, statePayloadHash} = load('../runtime/StateFileFormat')
     f.updater = load('FormUpdater', {
       './FormBindings': {formBindings: cached, async refreshFormBindings(given) {
         assert.strictEqual(given, context); f.refreshes++
@@ -1182,14 +1183,30 @@ async function updaterChecks(version, saved) {
       './ProjectStore': {STATE_MAX_BYTES: load('ProjectStore').STATE_MAX_BYTES, store: {
         getProject: id => id === 'target' ? {id, createdAt: 1, name: 'Counter', icon: ''} : null,
         getLatestVersion: () => f.latest, runtimeFlags: () => store.runtimeFlags(),
-        async loadState(...args) { f.loads++; return f.loadState(...args) }
+        stateRoot: () => store.stateRoot()
       }},
+      '../runtime/WidgetStateReader': {WidgetStateReader: class {
+        async readCommitted(appId, stamp) {
+          f.loads++
+          const encodedState = await f.loadState(appId, stamp), payload = statePayloadBytes(encodedState)
+          return {kind: 'READY', format: 'FORMAT2', source: 'MAIN', stamp, encodedState, matchingStamp: true,
+            recovered: false, header: {format: 2, appId, schemaVersion: 1, vmGeneration: 1, revision: 1,
+              payloadLength: payload.byteLength, payloadHash: statePayloadHash(stamp, payload)}}
+        }
+      }},
+      '../runtime/WidgetSnapshotStore': {WidgetSnapshotStore: class {
+        async writeAfterDelivery() { return 'WRITTEN' }
+      }},
+      '@kit.AbilityKit': {application: {
+        createModuleContext: async () => ({cacheDir: '/fixture/el1-cache'})
+      }, contextConstant: {AreaMode: {EL1: 0}}},
       './LiveFormService': {liveBinding() { assert.fail('Main must use the actual mainLiveBinding') }},
       '@kit.FormKit': {formBindingData: {createFormBindingData: value => value}, formProvider: {
         getPublishedRunningFormInfos: async () => Object.keys(entries).map(formId => ({formId, formName: 'live'})),
         async updateForm(id, data) { f.sent.push({id, data}); await f.send(id, data) }
       }}
     }, new Map())
+    f.updater.configureCardRefreshCommittedReader(() => undefined)
     return f
   }
   for (const count of [1, 4]) for (const method of ['refreshProjectCards', 'refreshForms']) {
@@ -1197,7 +1214,7 @@ async function updaterChecks(version, saved) {
     if (method === 'refreshProjectCards') await f.updater.refreshProjectCards('target', '', true)
     else await f.updater.refreshForms()
     assert.equal(f.refreshes, 1, method + ' refreshes the registry once regardless of card count')
-    assert.equal(f.loads, count)
+    assert.equal(f.loads, 1, method + ' reads committed state once per batch regardless of card count')
     assert.deepEqual(f.sent.map(item => item.id), Object.keys(f.entries))
     assert(f.sent.every(item => item.data.live && item.data.projectId === 'target'))
   }
@@ -1225,7 +1242,7 @@ async function updaterChecks(version, saved) {
     release(saved)
     await pending
     assert.equal(f.refreshes, 1)
-    assert.equal(f.sent.length, 0, mode + ' cache update during loadState prevents a stale send')
+    assert.equal(f.sent.length, 0, mode + ' cache update during committed read prevents a stale send')
   }
   for (const [mode, mutate] of Object.entries(mutations)) {
     const f = fixture()
