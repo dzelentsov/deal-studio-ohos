@@ -860,7 +860,8 @@ function frameActions(nodes: CardNode[]): WidgetActionDescriptor[] {
         if ((node.kind === 'toggle' || node.kind === 'checkbox') && node.action.length > 0) {
           add({ kind: 'switch', handler: node.action })
         }
-        if (node.kind === 'surface' && node.pointer.length > 0) {
+        if (node.kind === 'surface' && node.pointer.length > 0 &&
+            Number.isFinite(node.w) && node.w > 0 && Number.isFinite(node.h) && node.h > 0) {
           add({ kind: 'surface', handler: node.pointer, width: node.w, height: node.h })
         }
         if ((node.kind === 'layers' && node.links !== undefined && node.links.length > 0) ||

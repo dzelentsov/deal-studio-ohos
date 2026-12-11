@@ -124,7 +124,6 @@ export default class EntryAbility extends UIAbility {
     if (this.runtimeMaintenanceInitialized) { return }
     this.runtimeMaintenanceInitialized = true
     sweepWidgetSnapshots()
-    refreshForms()
   }
 
   private initializeUi(want?: Want): void {
@@ -969,6 +968,7 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     if (this.vmSafetyLaunchMode !== 'normal') { return }
+    this.initializeRuntimeMaintenance()
     this.initialCallBackgroundPending = false
     this.diagnosticForegroundCount++
     StateLifecycleDiag.emit('MAIN', 'FOREGROUND')

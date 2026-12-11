@@ -1501,7 +1501,8 @@ async function updaterChecks(version, saved) {
     const f = timedFixture(2), action = actionFor(await f.updater.prepareInitialLiveBinding('target'))
     const hold = f.updater.holdSourceCard('101')
     f.snapshot = actorState('FORMAT2', saved, 2)
-    f.updater.scheduleCardRefresh('target')
+    f.updater.scheduleCardRefresh('target', 'action')
+    assert.deepEqual([...f.timers.values()].map(timer => timer.ms), [5000])
     assert.equal(await f.updater.respondToSourceCard('101', 'committed', () => true, hold, action), 'delivered')
     hold.release()
     f.fire(5000)
@@ -1650,7 +1651,7 @@ async function updaterChecks(version, saved) {
     await f.updater.refreshProjectCards('target', '', true)
     const first = f.updater.holdSourceCard('101'), last = f.updater.holdSourceCard('101')
     f.snapshot = actorState('FORMAT2', saved, 2)
-    f.updater.scheduleCardRefresh('target')
+    f.updater.scheduleCardRefresh('target', 'action')
     f.fire(5000)
     await settle()
     assert.deepEqual(f.sent.slice(2).map(item => item.id), ['102'], 'debounce skips the held source card')
@@ -2588,17 +2589,31 @@ const source = fs.readFileSync(path.join(__dirname,'examples/widget-counter.vera
   let callback, disposed = false, received
   const callee = {on(method, handler) { assert.equal(method, widget.WIDGET_ACTION_METHOD); callback = handler },
     off(method) { assert.equal(method, widget.WIDGET_ACTION_METHOD); assert(disposed) }}
+  let brokerUid = 5523, permissionGranted = true, localCalling = true
+  const callContext = {...context, applicationInfo: {...context.applicationInfo, uid: 20010002, accessTokenId: 457}}
   const callDependencies = {
     '@kit.IPCKit': {rpc: {}},
+    '@kit.ArkTS': {process: {ProcessManager: class {
+      getUidForName(name) { assert.equal(name, 'foundation'); return brokerUid }
+    }}},
+    '@kit.AbilityKit': {abilityAccessCtrl: {GrantStatus: {PERMISSION_GRANTED: 0}, createAtManager: () => ({
+      checkAccessTokenSync(tokenId, permission) {
+        assert.equal(tokenId, 789); assert.equal(permission, 'ohos.permission.REQUIRE_FORM')
+        return permissionGranted ? 0 : -1
+      }
+    })}},
+    '@kit.PerformanceAnalysisKit': {hilog: {info() {}, warn() {}, error() {}}},
     '../runtime/WidgetBackground': {WIDGET_EFFECT_TIMEOUT_MS: 5000},
     './FormUpdater': {}, './VeraSource': {}
   }
-  assert.equal(load('WidgetActionCall', callDependencies, new Map()).registerWidgetActionCall(callee, context, {}), null)
+  assert.equal(load('WidgetActionCall', {...callDependencies,
+    '../widget/WidgetAction': {...widget, WIDGET_ACTION_DELIVERY_ENABLED: false}}, new Map())
+    .registerWidgetActionCall(callee, callContext, {}), null)
   assert.equal(callback, undefined, 'disabled delivery registers nothing')
   const identity = {...caller}
   let enqueue, acquired
-  const host = {async acquireWidgetAction(program, options, action, dependencies) {
-    acquired = {program, options, action, dependencies}
+  const host = {async acquireWidgetAction(program, options, action, dependencies, protection) {
+    acquired = {program, options, action, dependencies, protection}
     return {status: 'ACCEPTED'}
   }}
   const adapter = load('WidgetActionCall', {
@@ -2608,19 +2623,34 @@ const source = fs.readFileSync(path.join(__dirname,'examples/widget-counter.vera
     './FormUpdater': {refreshWidgetActionTarget: async () => true, widgetActionTargetCurrent: () => true,
       prepareWidgetActionFrame: async () => null, holdSourceCard: () => ({release() {}}),
       respondToSourceCard: async (_id, _response, alive) => alive() ? 'delivered' : 'superseded'},
-    '../widget/WidgetAction': {...widget, WIDGET_ACTION_DELIVERY_ENABLED: true},
-    '@kit.IPCKit': {rpc: {IPCSkeleton: {getCallingUid: () => identity.uid,
+    '@kit.IPCKit': {rpc: {IPCSkeleton: {isLocalCalling: () => localCalling, getCallingUid: () => identity.uid,
       getCallingPid: () => identity.pid, getCallingTokenId: () => identity.tokenId}}},
     '../runtime/WidgetActionPort': {WidgetActionPort: class {
-      constructor(deps) { assert.equal(deps.authorize(caller), false); enqueue = deps.enqueue; assert.equal(typeof enqueue, 'function') }
-      async receive(text, caller) { received = {text, caller} }
+      constructor(deps) {
+        assert.equal(deps.authorize(caller), false)
+        assert.equal(deps.authorize({uid: callContext.applicationInfo.uid, pid: 321, tokenId: 457}), true)
+        const broker = {uid: 5523, pid: 1631, tokenId: 789}
+        assert.equal(deps.authorize(broker), true)
+        permissionGranted = false
+        assert.equal(deps.authorize(broker), false)
+        permissionGranted = true
+        brokerUid = -1
+        assert.equal(deps.authorize(broker), false)
+        brokerUid = 5523
+        localCalling = false
+        assert.equal(deps.authorize(broker), false)
+        localCalling = true
+        enqueue = deps.enqueue; assert.equal(typeof enqueue, 'function')
+      }
+      async receive(text, caller) { received = {text, caller}; return {outcome: 'enqueued', reason: ''} }
       dispose() { disposed = true }
     }}
   }, new Map())
-  const cleanup = adapter.registerWidgetActionCall(callee, context, host)
+  const cleanup = adapter.registerWidgetActionCall(callee, callContext, host)
   assert.deepEqual(await enqueue(events[0]), {outcome: 'enqueued', reason: ''})
   assert.deepEqual(acquired.action, events[0].action)
   assert.equal(acquired.options.persistKey, events[0].appId)
+  assert.equal(acquired.protection, 'CALL_BEST_EFFORT')
   assert.equal(await acquired.dependencies.refreshTarget(acquired.action), true)
   const reply = callback({readString() { Object.assign(identity, {uid: 0, pid: 0, tokenId: 0}); return text }})
   assert.deepEqual(received, {text, caller}, 'IPC identity is captured before parcel reading')
@@ -2634,25 +2664,39 @@ const source = fs.readFileSync(path.join(__dirname,'examples/widget-counter.vera
   callback({readString() { assert.fail('stale callback must not read the parcel') }})
   assert.equal(received, undefined)
 
-  let guardedCallback, admission
+  let guardedCallback, admission, guardedReads = 0, guardedAcquires = 0
+  const guardedIdentity = {...caller}
   const guardedCallee = {on(method, handler) { assert.equal(method, widget.WIDGET_ACTION_METHOD); guardedCallback = handler },
     off(method) { assert.equal(method, widget.WIDGET_ACTION_METHOD) }}
   const guardedAdapter = load('WidgetActionCall', {
     ...callDependencies,
     '../widget/WidgetAction': {...widget, WIDGET_ACTION_DELIVERY_ENABLED: true},
-    '@kit.IPCKit': {rpc: {IPCSkeleton: {getCallingUid: () => caller.uid,
-      getCallingPid: () => caller.pid, getCallingTokenId: () => caller.tokenId}}},
-    './FormBindings': {async boundProject() { assert.fail('unverified caller must not read bindings') }},
+    '@kit.IPCKit': {rpc: {IPCSkeleton: {isLocalCalling: () => true, getCallingUid: () => guardedIdentity.uid,
+      getCallingPid: () => guardedIdentity.pid, getCallingTokenId: () => guardedIdentity.tokenId}}},
+    './FormBindings': {async boundProject() { guardedReads++; return 'target' }},
+    './ProjectStore': {store: {getProject: () => ({createdAt: 1}),
+      getVersion: () => ({id: 'v1', vbc2: 'fixture'}), assertStateAdmission() {}}},
     '../runtime/WidgetActionPort': {WidgetActionPort: class extends WidgetActionPort {
       receive(text, caller) { admission = super.receive(text, caller); return admission }
     }}
   }, new Map())
-  const guardedCleanup = guardedAdapter.registerWidgetActionCall(guardedCallee, context, {
-    async acquireWidgetAction() { assert.fail('unverified caller must not acquire an actor') }
+  const guardedCleanup = guardedAdapter.registerWidgetActionCall(guardedCallee, callContext, {
+    async acquireWidgetAction(_program, _options, _action, _dependencies, protection) {
+      guardedAcquires++
+      assert.equal(protection, 'CALL_BEST_EFFORT')
+      return {status: 'ACCEPTED'}
+    }
   })
   assert.equal(typeof guardedCleanup, 'function')
   guardedCallback({readString: () => text})
   assert.deepEqual(await admission, {outcome: 'rejected', reason: 'UNAUTHORIZED'})
+  assert.equal(guardedReads, 0)
+  assert.equal(guardedAcquires, 0)
+  Object.assign(guardedIdentity, {uid: 5523, pid: 1631, tokenId: 789})
+  guardedCallback({readString: () => text})
+  assert.deepEqual(await admission, {outcome: 'enqueued', reason: ''})
+  assert.equal(guardedReads, 1)
+  assert.equal(guardedAcquires, 1)
   guardedCleanup()
 }
 const version = await store.createVersion(project.id,source,loadVera('VeraCompiler').compileVeraSource(source).vbc2,'Counter')

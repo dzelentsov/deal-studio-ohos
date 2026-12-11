@@ -11,6 +11,7 @@ import type { StateSnapshot } from '../runtime/shared/StatePort'
 import type { AcquireOptions, ProgramRef } from '../runtime/shared/Messages'
 import { deserializeVbc2 } from './VeraInterpreter'
 import { stateDigestOf } from '../runtime/WidgetFrameDigest'
+import { WidgetActionValidationError } from '../runtime/WidgetActionValidation'
 import { WidgetStateReader } from '../runtime/WidgetStateReader'
 import { WidgetSnapshotEntry, WidgetSnapshotStore } from '../runtime/WidgetSnapshotStore'
 import { veraStateStamp } from './VeraStateStamp'
@@ -192,7 +193,8 @@ interface CardSourceMetadata {
   stamp: string
   revision: number
   format2: boolean
-  digest: string
+  /** Internal content identity of CardSource.encoded; not the frame's stateDigest. */
+  contentDigest: string
 }
 
 interface PreparedCardSource {
@@ -236,6 +238,7 @@ interface CardRefreshDiagnostic {
   event: string
   reason: string
   cards: number
+  skipped: number
   framesBuilt: number
   durationMs: number
   updateFormErrors: number
@@ -243,7 +246,10 @@ interface CardRefreshDiagnostic {
 
 interface CardBatch {
   started: number
+  /** Cards that went through the update (hold and publication gates passed). */
   cards: number
+  /** Cards not touched because their source card was held or a newer publication superseded this one. */
+  skipped: number
   framesBuilt: number
   updateFormErrors: number
   reads: Map<string, Promise<CardSource | null>>
@@ -443,21 +449,25 @@ function snapshotSource(snapshot: StateSnapshot): CardSource {
     encoded: snapshot.encoded, format2: snapshot.format === 'FORMAT2' }
 }
 
+function sourceContentDigest(source: CardSource): string {
+  return stateDigestOf(source.encoded)
+}
+
 function sameMetadata(a: CardSourceMetadata, b: CardSourceMetadata): boolean {
   return a.appId === b.appId && a.stamp === b.stamp && a.revision === b.revision &&
-    a.format2 === b.format2 && a.digest === b.digest
+    a.format2 === b.format2 && a.contentDigest === b.contentDigest
 }
 
 function rememberSource(source: CardSource, authoritative: boolean = false): CardSource {
   let previous = knownSources.get(source.appId)
   let resident = residentSources.get(source.appId)!
   let unchanged = resident.source !== null && sameContent(resident.source, source)
-  let digest = unchanged && previous !== undefined ? previous.digest : stateDigestOf(JSON.stringify(source.encoded))
+  let contentDigest = unchanged && previous !== undefined ? previous.contentDigest : sourceContentDigest(source)
   if (!authoritative && previous !== undefined && (source.revision < previous.revision ||
       (source.revision === previous.revision && (source.stamp !== previous.stamp ||
-        digest !== previous.digest)))) { throw new Error('Widget committed snapshot superseded') }
+        contentDigest !== previous.contentDigest)))) { throw new Error('Widget committed snapshot superseded') }
   knownSources.set(source.appId, { appId: source.appId, stamp: source.stamp, revision: source.revision,
-    format2: source.format2, digest: digest })
+    format2: source.format2, contentDigest: contentDigest })
   if (!unchanged) {
     resident.prepared = null
     resident.frames.clear()
@@ -549,7 +559,7 @@ function sourceCurrent(identity: CardReadIdentity, source: CardSource | null): b
 }
 
 function newBatch(reconcile: boolean = false, diagnoseReconcile: boolean = reconcile): CardBatch {
-  return { started: Date.now(), cards: 0, framesBuilt: 0, updateFormErrors: 0,
+  return { started: Date.now(), cards: 0, skipped: 0, framesBuilt: 0, updateFormErrors: 0,
     reads: new Map<string, Promise<CardSource | null>>(), cached: new Set<string>(), unavailable: new Set<string>(),
     reconcile: reconcile, diagnoseReconcile: diagnoseReconcile, reconcileSelections: new Set<string>(),
     cacheReads: new Map<string, Promise<WidgetSnapshotEntry | null>>(), cacheDigestSource: null,
@@ -559,7 +569,7 @@ function newBatch(reconcile: boolean = false, diagnoseReconcile: boolean = recon
 function cardRefreshDiagnostic(batch: CardBatch, reason: string): void {
   try {
     let diagnostic: CardRefreshDiagnostic = { event: 'CARD_REFRESH', reason: reason, cards: batch.cards,
-      framesBuilt: batch.framesBuilt, durationMs: Math.max(0, Date.now() - batch.started),
+      skipped: batch.skipped, framesBuilt: batch.framesBuilt, durationMs: Math.max(0, Date.now() - batch.started),
       updateFormErrors: batch.updateFormErrors }
     console.info(JSON.stringify(diagnostic))
   } catch (_error) {}
@@ -604,7 +614,7 @@ function matchingCacheFrame(entry: WidgetSnapshotEntry | null, identity: CardRea
     return undefined
   }
   if (batch.cacheDigestSource === null || !sameContent(batch.cacheDigestSource, source)) {
-    batch.cacheDigest = stateDigestOf(source.encoded)
+    batch.cacheDigest = sourceContentDigest(source)
     batch.cacheDigestSource = source
   }
   return entry.sourceVersion.stateDigest === batch.cacheDigest ? entry.frame : undefined
@@ -631,6 +641,10 @@ function cardBinding(base: CompactCardFrame, formId: string): formBindingData.Fo
     cardJsonBytes(JSON.stringify(widgetActionId))
   if (bytes > LIVE_MAX_JSON) { throw new WidgetFrameError('CARD_LIMIT') }
   return formBindingData.createFormBindingData(compact)
+}
+
+function retryableFrameFailure(error: Error): boolean {
+  return error instanceof WidgetFrameError && error.result === 'OVERRUN'
 }
 
 async function prepareMainBinding(identity: CardReadIdentity, current: () => boolean, batch: CardBatch,
@@ -693,7 +707,7 @@ async function prepareMainBinding(identity: CardReadIdentity, current: () => boo
         resident.prepared = prepareWidgetFrame(program, source.encoded, { vmGeneration: source.generation,
           revision: source.revision, stamp: source.stamp, stateDigest: source.format2 ? undefined : '' }, { budget: budget })
       } catch (error) {
-        prepared.failure = error as Error
+        if (!retryableFrameFailure(error as Error)) { prepared.failure = error as Error }
         throw error as Error
       }
     }
@@ -718,7 +732,9 @@ async function prepareMainBinding(identity: CardReadIdentity, current: () => boo
       if (frameNow() - buildStarted >= budget.deadlineMs) { throw new WidgetFrameError('OVERRUN') }
       return { source: source, frame: frame, binding: binding }
     } catch (error) {
-      prepared.failures.set(identity.dimension, error as Error)
+      if (!retryableFrameFailure(error as Error)) {
+        prepared.failures.set(identity.dimension, error as Error)
+      }
       throw error as Error
     }
   }, (): boolean => current(), immediate, (data: MainCardBinding): void => {
@@ -727,7 +743,7 @@ async function prepareMainBinding(identity: CardReadIdentity, current: () => boo
       built.bytes += 2 * JSON.stringify(data.frame).length
     }
   }, (error: Error): void => {
-    if (built !== null && error instanceof WidgetFrameError) {
+    if (built !== null && error instanceof WidgetFrameError && !retryableFrameFailure(error as Error)) {
       preparedSources.get(program.appId)?.failures.set(identity.dimension, error as Error)
     }
   })
@@ -900,6 +916,40 @@ export interface WidgetActionTarget {
   current: () => boolean
 }
 
+interface AppRefreshCapability {
+  vbc2: string
+  declared: boolean
+}
+
+const APP_REFRESH_CAPABILITY_LIMIT: number = 8
+const appRefreshCapabilities: Map<string, AppRefreshCapability> = new Map<string, AppRefreshCapability>()
+
+/**
+ * Whether the program declares both widget and widgetRefresh. The answer depends only on the bytecode, so it is
+ * computed once per (appId, vbc2) instead of deserializing the whole program on every open or foreground; the
+ * negative answer, the common one, is cached too. Small LRU: an entry holds a reference to the program text.
+ */
+function declaresWidgetRefresh(appId: string, vbc2: string): boolean {
+  const known = appRefreshCapabilities.get(appId)
+  if (known !== undefined && known.vbc2 === vbc2) {
+    appRefreshCapabilities.delete(appId)
+    appRefreshCapabilities.set(appId, known)
+    return known.declared
+  }
+  const functions = deserializeVbc2(vbc2).functions
+  const declared = functions.some((fn): boolean => fn.name === 'widget') &&
+    functions.some((fn): boolean => fn.name === 'widgetRefresh')
+  appRefreshCapabilities.delete(appId)
+  appRefreshCapabilities.set(appId, { vbc2: vbc2, declared: declared })
+  if (appRefreshCapabilities.size > APP_REFRESH_CAPABILITY_LIMIT) {
+    for (let oldest of appRefreshCapabilities.keys()) {
+      appRefreshCapabilities.delete(oldest)
+      break
+    }
+  }
+  return declared
+}
+
 export async function resolveAppRefreshTarget(projectId: string, isCurrent: () => boolean): Promise<WidgetActionTarget | null> {
   if (projectId.length === 0 || !isCurrent()) { return null }
   try {
@@ -912,10 +962,8 @@ export async function resolveAppRefreshTarget(projectId: string, isCurrent: () =
     const createdAt = project.createdAt
     const versionId = version.id
     const vbc2 = version.vbc2
-    const functions = deserializeVbc2(vbc2).functions
-    if (!functions.some((fn): boolean => fn.name === 'widget') ||
-        !functions.some((fn): boolean => fn.name === 'widgetRefresh')) { return null }
     const appId = projectId + '/' + versionId
+    if (!declaresWidgetRefresh(appId, vbc2)) { return null }
     const program: ProgramRef = { vbc2: vbc2, stamp: veraStateStamp(vbc2) }
     const options: AcquireOptions = { mode: 'LIVE_PERSISTENT', persistKey: appId, seedState: '' }
     const current = (): boolean => {
@@ -936,8 +984,17 @@ export async function resolveAppRefreshTarget(projectId: string, isCurrent: () =
   }
 }
 
+/**
+ * The registries behind an action cannot be read: the action is rejected without running anything, with the same
+ * reason the Port gives when it cannot resolve the form (otherwise the host reports a generic failure).
+ */
+async function refreshActionBindings(): Promise<void> {
+  try { await refreshMainBindings() }
+  catch (_) { throw new WidgetActionValidationError('BINDING_UNAVAILABLE') }
+}
+
 export async function refreshWidgetActionTarget(action: WidgetAction): Promise<boolean> {
-  await refreshMainBindings()
+  await refreshActionBindings()
   return widgetActionTargetCurrent(action)
 }
 
@@ -952,7 +1009,7 @@ export function widgetActionTargetCurrent(action: WidgetAction): boolean {
 }
 
 export async function prepareWidgetActionFrame(action: WidgetAction): Promise<LiveFrame | null> {
-  await refreshMainBindings()
+  await refreshActionBindings()
   if (!widgetActionTargetCurrent(action)) { return null }
   let identity = new CardReadIdentity(formBindings.projectFor(action.formId), action.formId)
   let current = (): boolean => identity.current() && widgetActionTargetCurrent(action)
@@ -1027,14 +1084,14 @@ export function respondToSourceCard(formId: string, response: 'touch' | 'committ
 
 async function updateCardById(formId: string, live: boolean, projectId: string, mainProcess: boolean,
     request: CardRequest, batch: CardBatch, forceDelivery: boolean = false): Promise<void> {
-  batch.cards++
-  if (!sourceCardAllowed(formId)) { return }
+  if (!sourceCardAllowed(formId)) { batch.skipped++; return }
   let publication = reservePublication(formId, request)
-  if (publication === null) { return }
+  if (publication === null) { batch.skipped++; return }
   let identity = new CardReadIdentity(projectId, formId)
   let current = (): boolean => sourceCardAllowed(formId) &&
     cardPublications.get(formId) === publication && !publication.retired && identity.current()
-  if (!current()) { return }
+  if (!current()) { batch.skipped++; return }
+  batch.cards++
   identity.retain()
   try {
     await publicationWork(publication, async (ready: Promise<void>): Promise<void> => {
@@ -1116,6 +1173,7 @@ function refreshRunningForms(excludeFormId: string, includeLive: boolean, source
                     .map((id: string): Promise<void> => update(id, projectId, cardRequest, cardBatch)))
                 } finally {
                   batch.cards += cardBatch.cards
+                  batch.skipped += cardBatch.skipped
                   batch.framesBuilt += cardBatch.framesBuilt
                   batch.updateFormErrors += cardBatch.updateFormErrors
                 }
@@ -1138,12 +1196,34 @@ function refreshRunningForms(excludeFormId: string, includeLive: boolean, source
   })()
 }
 
+/**
+ * Startup reconciliation is requested twice in quick succession on a normal launch (runtime init in onCreate, then
+ * onForeground) and each request re-sends every bound card. A request that arrives while a full run is in flight
+ * joins it, and one that arrives right after a successful run is dropped: the run already sent the committed
+ * state, and later commits reach the cards through the debounced push. Runs with an excluded form are never merged.
+ */
+const FULL_RECONCILE_COALESCE_MS: number = 2000
+let fullReconcile: Promise<void> | null = null
+let fullReconcileDoneAt: number = -1
+
 export function refreshForms(excludeFormId: string = ''): Promise<void> {
-  return refreshRunningForms(excludeFormId, true)
+  if (excludeFormId.length > 0) { return refreshRunningForms(excludeFormId, true) }
+  if (fullReconcile !== null) { return fullReconcile }
+  if (fullReconcileDoneAt >= 0 && frameNow() - fullReconcileDoneAt < FULL_RECONCILE_COALESCE_MS) {
+    return Promise.resolve()
+  }
+  const run = refreshRunningForms('', true)
+  fullReconcile = run
+  const finish = (succeeded: boolean): void => {
+    if (fullReconcile === run) { fullReconcile = null }
+    fullReconcileDoneAt = succeeded ? frameNow() : -1
+  }
+  run.then((): void => { finish(true) }, (): void => { finish(false) })
+  return run
 }
 
 export function refreshProjectListForms(): Promise<void> {
-  return refreshRunningForms('', false)
+  return refreshRunningForms('', false, undefined, 'list')
 }
 
 function refreshBoundProject(projectId: string, excludeFormId: string, mainProcess: boolean,
@@ -1248,9 +1328,15 @@ function armRefreshTimer(): void {
   }, CARD_REFRESH_MS)
 }
 
+/** What explains a coalesced refresh best: a widget action over an app refresh over a plain save. */
+function refreshReasonRank(reason: CardRefreshSaveReason): number {
+  return reason === 'action' ? 2 : reason === 'app' ? 1 : 0
+}
+
 export function scheduleCardRefresh(projectId: string, reason: CardRefreshSaveReason = 'save'): void {
   if (projectId.length === 0) { return }
-  pendingProjects.set(projectId, reason)
+  const known = pendingProjects.get(projectId)
+  pendingProjects.set(projectId, known !== undefined && refreshReasonRank(known) > refreshReasonRank(reason) ? known : reason)
   armRefreshTimer()
 }
 

@@ -104,9 +104,7 @@ the box empty -- "What should the widget show?" -- and the **Widget** tab open. 
   from the clock moves by itself. When the state itself goes out of date with the time (the day's figures, a countdown that
   is over), Make widget may add `function widgetRefresh(state): AppState` (signature checked, `E2113`). On each periodic
   update `LiveFormService.liveFormRefresh` runs it as a tap runs a handler -- phone effects refused, render, THEN commit --
-  and the project's other cards are redrawn. `RefreshLedger` (`widget-refresh.json`) lets it run once per project per
-  `REFRESH_EVERY_MS` (20 minutes), however many cards show it; a failing one waits for the next period. Validation runs it
-  twice and refuses one whose second run changes the state again (timestamps may differ by under a minute). The splice
+  and the project's other cards are redrawn. Validation runs it twice and refuses one whose second run changes the state again (timestamps may differ by under a minute). The splice
   treats it as the widget's own: replaced with the widget, dropped when a new widget has none.
 
 Host replay (`deepseek-flash`, thinking off, the refine request DeepSeekEngine sends, up to three attempts with the error fed

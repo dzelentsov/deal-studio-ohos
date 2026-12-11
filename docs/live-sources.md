@@ -95,8 +95,7 @@ check and the request (DNS rebinding) is not covered.
 connect and 4 s to read: the card's update has about ten seconds. The answer is handed to the state saved by the time it
 arrives: when the app saved during the fetch, its state is kept and the answer applied to it. The once-per-period mark is set
 before the fetch, so cards of one project updated together fetch once. Make widget tells the model so; its check
-answers the call with a failure, which the handler must take and still draw. The card's update runs `widgetRefresh` when the card
-is added and then about every 30 minutes (once per project per 20 minutes, `RefreshLedger`).
+answers the call with a failure, which the handler must take and still draw.
 
 ## Measured
 

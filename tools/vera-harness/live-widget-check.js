@@ -81,7 +81,7 @@ assert.equal([...card.matchAll(/onPoint: \(handler: string, x: number, y: number
   const ts = require(process.env.VERA_TYPESCRIPT_PATH || 'typescript')
   const widget = loadVera('../widget/WidgetAction')
   const { parseWidgetAction } = loadVera('../runtime/WidgetActionPort')
-  assert.equal(widget.WIDGET_ACTION_DELIVERY_ENABLED, false)
+  assert.equal(widget.WIDGET_ACTION_DELIVERY_ENABLED, true)
   const method = card.slice(card.indexOf('  private post('), card.indexOf('  private openApp('))
   const compiled = ts.transpileModule('class CardProbe {\n' + method + '\n}', {
     compilerOptions: { target: ts.ScriptTarget.ES2020 }
