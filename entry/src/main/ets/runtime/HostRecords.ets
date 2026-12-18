@@ -7,7 +7,8 @@ import type { VeraUiNode } from '../vera/VeraUi'
 import type { GfxOp } from '../vera/VeraGfx'
 import type { WorldSpec } from '../vera/VeraScene'
 import type { StateSnapshot } from './shared/StatePort'
-import type { WidgetEventChain, WidgetTurnActor } from './HostWidgetEvents'
+import type { WidgetEventChain } from './host/WidgetChains'
+import type { WidgetTurnActor } from './HostWidgetEvents'
 import type { HostPublicationFence } from './HostPublication'
 
 export interface HostActor extends WidgetTurnActor {

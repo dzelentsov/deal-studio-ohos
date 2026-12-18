@@ -313,7 +313,11 @@ async function main(args) {
   if (fs.existsSync(options.output) && !fs.lstatSync(options.output).isFile()) throw Error('Output must be a regular file, not a symlink')
   const protectedRoots = [__dirname, ...(options.corpus ? [fs.realpathSync(options.corpus)] : [])]
   const realOutput = path.join(fs.realpathSync(path.dirname(options.output)), path.basename(options.output))
-  if (protectedRoots.some(root => realOutput === root || realOutput.startsWith(root + path.sep))) throw Error('Output must not overwrite harness or corpus inputs')
+  const baselines = path.join(__dirname, 'baselines')
+  const inBaselines = realOutput.startsWith(baselines + path.sep)
+  if (!inBaselines && protectedRoots.some(root => realOutput === root || realOutput.startsWith(root + path.sep))) {
+    throw Error('Output must not overwrite harness or corpus inputs')
+  }
   let expected
   if (options.mode === 'compare') {
     expected = JSON.parse(fs.readFileSync(options.output, 'utf8'))

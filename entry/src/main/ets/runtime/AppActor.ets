@@ -5,18 +5,19 @@ import { UiHostEnvironment, HostEffect, VeraUiNode, decodeVeraUi } from '../vera
 import { decodeGfx, GfxOp } from '../vera/VeraGfx'
 import { decodeScene, WorldSpec as SceneSpec } from '../vera/VeraScene'
 import { carryState } from '../vera/VeraStateCarry'
-import { store, STATE_MAX_BYTES } from '../vera/ProjectStore'
+import { STATE_MAX_BYTES } from './shared/Limits'
+import type { StateServices } from './shared/StateServices'
 import type { ProjectStateRecoveryOwner } from '../vera/ProjectStateMigration'
 import { StateManager, StateManagerOptions } from './StateManager'
 import { canonicalPayload, statePayloadBytes, validateEncodedState } from './StateFormat'
 import { ProgramRef, AcquireOptions, RuntimeMode } from './shared/Messages'
 import { StageTrace, StateLifecycleDiag } from './trace/StageTrace'
-import { HostActor } from './InProcessHost'
+import type { HostActor } from './HostRecords'
 import type { StatePort, StateTransaction, StateAcceptanceResult, ReloadResult, StateStorageFactory,
   StateStoragePort, StateDiagnostic, StateSnapshot } from './shared/StatePort'
 import type { CommitResult } from './StateIo'
 import { CommitPolicy, StateTurnSource } from './CommitPolicy'
-import { SOURCE_TARGET } from '../vera/VeraSource'
+import { SOURCE_TARGET } from '../vera/VeraEffectTargets'
 import { WidgetSettle, WidgetSettleRun, discoverWidgetClockDrivers } from './WidgetSettle'
 
 export interface WidgetActorResult {
@@ -1000,7 +1001,13 @@ export interface AppActorCallbacks {
 }
 
 class AppActorStorageFactory implements StateStorageFactory {
-  create(): StateStoragePort { return store.createStateStorage() }
+  private services: StateServices
+
+  constructor(services: StateServices) {
+    this.services = services
+  }
+
+  create(): StateStoragePort { return this.services.createStateStorage() }
 }
 
 class AppActorStateOptions implements StateManagerOptions {
@@ -1046,6 +1053,7 @@ class AppActorMemoryRuntime {
 export class AppActor implements HostActor {
   private callbacks: AppActorCallbacks
   private traceOwner: Object
+  private services: StateServices
   private vm: VirtualMachine | null = null
   private host: UiHostEnvironment | null = null
   private manager: StateManager | null = null
@@ -1072,10 +1080,11 @@ export class AppActor implements HostActor {
   private callbacksActive: number = 0
   private pendingInitializations: number = 0
 
-  constructor(callbacks: AppActorCallbacks, traceOwner: Object) {
+  constructor(callbacks: AppActorCallbacks, traceOwner: Object, services: StateServices) {
     this.callbacks = callbacks
     this.traceOwner = traceOwner
-  }
+    this.services = services
+}
 
   ready(): boolean {
     if (this.disposed || this.cancelled || !this.active || this.coordinator === null) { return false }
@@ -1110,7 +1119,7 @@ export class AppActor implements HostActor {
   }
 
   private tracked<T>(options: AcquireOptions, work: () => Promise<T>): Promise<T> {
-    return options.mode === 'LIVE_PERSISTENT' ? store.trackStateOperation(options.persistKey, work) : work()
+    return options.mode === 'LIVE_PERSISTENT' ? this.services.trackStateOperation(options.persistKey, work) : work()
   }
 
   private version(): AppActorTurnVersion {
@@ -1207,7 +1216,7 @@ export class AppActor implements HostActor {
     this.pendingInitializations++
     try {
       await (target.mode === 'LIVE_PERSISTENT' ?
-        store.trackStateActivation(target.persistKey, (owner: ProjectStateRecoveryOwner): Promise<void> => initialize(owner)) :
+        this.services.trackStateActivation(target.persistKey, (owner: ProjectStateRecoveryOwner): Promise<void> => initialize(owner)) :
         initialize(null))
     } finally { this.pendingInitializations-- }
   }
@@ -1229,7 +1238,7 @@ export class AppActor implements HostActor {
     let reportedFailure: AppActorTurnError | null = null
     try {
       if (program.vbc2.length === 0) { throw new AppActorTurnError('STATE_VALIDATION_FAILED', initialKind) }
-      let flags = store.runtimeFlags()
+      let flags = this.services.runtimeFlags()
       if (working === null) {
         this.safety = flags.vmJournal
         let module = deserializeVbc2(program.vbc2)
@@ -1257,7 +1266,7 @@ export class AppActor implements HostActor {
       managerOptions.stamp = program.stamp
       managerOptions.mode = this.mode
       managerOptions.initialState = working === null ? NULL_VALUE : working
-      managerOptions.storageFactory = persistent ? new AppActorStorageFactory() : undefined
+      managerOptions.storageFactory = persistent ? new AppActorStorageFactory(this.services) : undefined
       managerOptions.allowInitialLostRecovery = persistent && working === null && recoveryOwner !== null
       managerOptions.rollbackGuard = this.safety ? this.vm! : undefined
       managerOptions.vmJournal = this.safety
@@ -1354,7 +1363,7 @@ export class AppActor implements HostActor {
         if (this.mode === 'PREVIEW') { await this.render(this.version()) }
       }
       if (loaded.kind === 'LOST' && recoveryOwner !== null && working === null && persistent) {
-        await store.withExclusiveStateRecovery(appId, recoveryOwner, async (scope): Promise<void> => {
+        await this.services.withExclusiveStateRecovery(appId, recoveryOwner, async (scope): Promise<void> => {
           validate?.()
           if (this.cancelled || this.disposed) { throw new AppActorTurnError('STATE_UNAVAILABLE', 'state') }
           loaded = await this.manager!.recoverLost()
@@ -1463,7 +1472,7 @@ export class AppActor implements HostActor {
         await this.activate(program, target, working)
       } catch (error) {
         if (!this.durable && !this.cancelled && !this.disposed &&
-            this.safety === previous.safety && store.runtimeFlags().vmJournal === previous.safety) {
+            this.safety === previous.safety && this.services.runtimeFlags().vmJournal === previous.safety) {
           this.restoreMemoryRuntime(previous)
         } else {
           try { await this.closeMemoryRuntime(previous) } catch (_closeError) {}

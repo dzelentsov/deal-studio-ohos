@@ -10,8 +10,9 @@ import { veraStateStamp } from './VeraStateStamp'
 import { formBindings, refreshFormBindings, setFormRegistryChanged } from './FormBindings'
 import { strictFormRefresh, formRenderNow, FORM_RENDER_BUDGET_MS } from './LiveFormService'
 import { AbilityContext } from './VeraPermissions'
-import { CardReadIdentity, CardSourceUnavailableError, setCardFrameCommittedReader, frameNow,
-  invalidateCardReads, forgetCardSources, trimPreparedSources, purgeWidgetSnapshots, prepareMainBinding, removedAppBinding, sourceCurrent,
+import { frameNow } from '../runtime/card/CardFrameScheduler'
+import { CardReadIdentity, CardSourceUnavailableError, setCardFrameCommittedReader, invalidateCardReads,
+  forgetCardSources, trimPreparedSources, purgeWidgetSnapshots, prepareMainBinding, removedAppBinding, sourceCurrent,
   cacheDelivered, markPendingCardProgram, matchPendingCardProgram, clearPendingCardProgram, newBatch,
   cardRefreshDiagnostic, track, pendingSnapshotWrites, hasPendingSnapshotWrites } from './FormCardFrames'
 import type { CardRefreshCommittedReader, CardBatch, MainCardBinding } from './FormCardFrames'

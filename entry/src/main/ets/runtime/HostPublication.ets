@@ -1,12 +1,12 @@
 import type { AppActorTurnVersion } from './AppActor'
 import type { AppSubscriber, DrawRequest, EffectRequest, FrameEnvelope, HostStateVersion,
-  RevisionedEffectRequest, RevisionedFrameEnvelope, RuntimeMode, SceneDraw, StateSnapshotEnvelope } from './shared/Messages'
+  RevisionedEffectRequest, UiFrame, RuntimeMode, SceneDraw, StateSnapshotEnvelope } from './shared/Messages'
 import type { VeraUiNode } from '../vera/VeraUi'
 import type { GfxOp } from '../vera/VeraGfx'
 import type { WorldSpec } from '../vera/VeraScene'
 import { StageTrace } from './trace/StageTrace'
 import type { StageTraceAttributes } from './trace/StageTrace'
-import type { WidgetEventChain } from './HostWidgetEvents'
+import type { WidgetEventChain } from './host/WidgetChains'
 import type { ActorRecord, HostLease, MailboxEntry } from './HostRecords'
 import { attempt, chain, safe } from './HostTurnResult'
 
@@ -61,12 +61,12 @@ function validatePublicationIdentity(appId: string, generation: number, version:
   }
 }
 
-export function makeRevisionedFrame(frame: FrameEnvelope, version: HostStateVersion): RevisionedFrameEnvelope {
+export function makeRevisionedFrame(frame: FrameEnvelope, version: HostStateVersion): UiFrame {
   validatePublicationIdentity(frame.appId, frame.vmGeneration, version)
   if (!publicationCounter(frame.frameSeq) || !publicationCounter(frame.appliedSeq)) {
     throw new Error('Invalid frame counters')
   }
-  let result: RevisionedFrameEnvelope = {
+  let result: UiFrame = {
     appId: frame.appId, vmGeneration: version.vmGeneration, runtimeMode: version.runtimeMode,
     stateRevision: version.stateRevision, frameSeq: frame.frameSeq, appliedSeq: frame.appliedSeq,
     reveal: frame.reveal, view: frame.view === null ? null : JSON.parse(JSON.stringify(frame.view)) as Object,

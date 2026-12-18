@@ -1316,12 +1316,15 @@ function externalGraphChecks() {
       create(): StateStoragePort { return this.store.createStateStorage() }
     }`)
     pin('runtime/AppActor.ets', 'AppActorStorageFactory', `class AppActorStorageFactory implements StateStorageFactory {
-      create(): StateStoragePort { return store.createStateStorage() }
+      private services: StateServices
+      constructor(services: StateServices) { this.services = services }
+      create(): StateStoragePort { return this.services.createStateStorage() }
     }`)
     const allowedImports = {
       StateIo: [formFile, readerFile], runStateIoTask: [poolFile], runStateCleanupTask: [cleanupFile],
       StateIoTaskPool: [storeFile], StateCleanupTaskPool: [storeFile],
-      StateStoragePort: [managerFile, storeFile, 'runtime/AppActor.ets'],
+      StateStoragePort: [managerFile, storeFile, 'runtime/AppActor.ets', 'runtime/ProjectStoreStateServices.ets',
+        'runtime/shared/StateServices.ets'],
       StateStorageFactory: [managerFile, storeFile, 'runtime/AppActor.ets']
     }
     for (const [file, name] of [[poolFile, 'stateIoTask'], [cleanupFile, 'stateCleanupTask'], [readerFile, 'widgetStateReadTask']]) {
@@ -1819,7 +1822,8 @@ function externalGraphChecks() {
             if (file === storeFile && owner === 'ProjectStore.createStateStorage' && ts.isNewExpression(node)) allowed = true
             if (kind === 'StateStoragePort' && ts.isCallExpression(node) && ts.isReturnStatement(parent) &&
                 ((file === storeFile && owner === 'ProjectStateStorageFactory.create') ||
-                 (file === 'runtime/AppActor.ets' && owner === 'AppActorStorageFactory.create'))) allowed = true
+                 (file === 'runtime/AppActor.ets' && owner === 'AppActorStorageFactory.create') ||
+                 (file === 'runtime/ProjectStoreStateServices.ets' && owner === 'ProjectStoreStateServices.createStateStorage'))) allowed = true
             if (kind === 'StateStoragePort' && ts.isCallExpression(node) && ts.isVariableDeclaration(parent) &&
                 file === storeFile && ['ProjectStateTasks.load', 'ProjectStateTasks.readHeader'].includes(owner)) allowed = true
             if (kind === 'StateCleanupTaskPool') allowed = file === storeFile &&
@@ -1923,7 +1927,7 @@ function externalGraphChecks() {
     ['worker direct invocation', 'runtime/StateIoTaskPool.ets', 'private admit(): void {', 'private admit(): void { stateIoTask(this.root, this.options, request);'],
     ['worker extraction', 'runtime/StateIoTaskPool.ets', 'private admit(): void {', 'private admit(): void { let run = stateIoTask;'],
     ['cleanup scope change', 'vera/ProjectStore.ets', 'cleanup.removeStateFilesKeepingStableLocks(cleanupScope)', 'cleanup.removeStateFilesKeepingStableLocks(otherScope)'],
-    ['factory hidden writer', 'runtime/AppActor.ets', 'create(): StateStoragePort { return store.createStateStorage() }', 'create(): StateStoragePort { let port = store.createStateStorage(); port.commit(request); return port }'],
+    ['factory hidden writer', 'runtime/AppActor.ets', 'create(): StateStoragePort { return this.services.createStateStorage() }', 'create(): StateStoragePort { let port = this.services.createStateStorage(); port.commit(request); return port }'],
     ['factory create escape', 'vera/ProjectStore.ets', 'this.storageFactory = factory', 'factory.create().commit(request); this.storageFactory = factory'],
     ['new worker export', 'runtime/StateIoTaskPool.ets', 'function stateIoTask(', 'export function stateIoTask('],
     ['new synchronous export', 'runtime/StateIo.ets', 'export class StateIo {', 'export function hiddenWrite() { return new StateIo(root, options) }\nexport class StateIo {'],
@@ -3477,7 +3481,7 @@ runtime/AppActor.ets
 ["AppActor.dispose","this.manager = null",[["try","finally"]]]
 ["AppActor.worldDirty","this.manager !== null && this.manager!.status().dirty",[]]
 runtime/InProcessHost.ets
-["InProcessHost.createActor","actor = this.actorFactory === null ? new AppActor(callbacks, record) :\n    this.actorFactory!(callbacks, record)",[]]
+["InProcessHost.createActor","actor = this.actorFactory === null ? new AppActor(callbacks, record, this.stateServices) :\n    this.actorFactory!(callbacks, record)",[]]
 runtime/StateManager.ets
 ["StateManager.notifyIdle","this.pending !== 0 || this.active !== null",[["if","this.pending !== 0 || this.active !== null","condition"]]]
 ["StateManager.whenIdle","this.pending !== 0 || this.active !== null",[["loop","this.pending !== 0 || this.active !== null"]]]

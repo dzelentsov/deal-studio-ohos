@@ -19,20 +19,20 @@ const interfaces = {
   InputEvent: ['appId:string', 'vmGeneration:number', 'kind:string', 'action:string', 'payload:InputPayload', 'persist:boolean', 'draws:DrawRequest[]', 'skipIfSame?:boolean'],
   TickEvent: ['tickerId:string', 'action:string', 'elapsed:number'],
   SceneDraw: ['nodeId:number', 'spec:WorldSpec'],
-  FrameEnvelope: ['appId:string', 'vmGeneration:number', 'frameSeq:number', 'appliedSeq:number', 'reveal:boolean', 'view:Object|null', 'gfx:Object[]', 'timing:number[]', 'scenes?:SceneDraw[]'],
-  EffectRequest: ['appId:string', 'vmGeneration:number', 'effectId:number', 'kind:string', 'rawTarget:string', 'params:string[]', 'resultHandler:string', 'mode:string'],
+  FrameEnvelope: ['appId:string', 'readonlyvmGeneration:number', 'frameSeq:number', 'appliedSeq:number', 'reveal:boolean', 'view:Object|null', 'gfx:Object[]', 'timing:number[]', 'scenes?:SceneDraw[]'],
+  EffectRequest: ['appId:string', 'readonlyvmGeneration:number', 'effectId:number', 'kind:string', 'rawTarget:string', 'params:string[]', 'resultHandler:string', 'mode:string'],
   HostStateVersion: ['readonlyruntimeMode:RuntimeMode', 'readonlyvmGeneration:number', 'readonlystateRevision:number'],
-  RevisionedFrameEnvelope: ['readonlyvmGeneration:number'],
+  UiFrame: ['readonlyvmGeneration:number'],
   RevisionedEffectRequest: ['readonlyvmGeneration:number'],
   StateSnapshotEnvelope: ['readonlyappId:string', 'readonlyencoded:string'],
-  AppSubscriber: ['onViewFrame(frame:RevisionedFrameEnvelope):void', 'onError(kind:string,message:string,inputSeq?:number):void', 'onStateSnapshot(encoded:string,snapshot?:StateSnapshotEnvelope):void', 'onStateSaved(projectId:string):void', 'onEffectRequest(effect:RevisionedEffectRequest):void', "onActorHandle?(handle:ActorHandle,reason?:'REPLACE'|'PROMOTE'):void", 'flushPendingInputFor(appId:string):void|Promise<void>', 'onMailboxWritable():void'],
+  AppSubscriber: ['onViewFrame(frame:UiFrame):void', 'onError(kind:string,message:string,inputSeq?:number):void', 'onStateSnapshot(encoded:string,snapshot?:StateSnapshotEnvelope):void', 'onStateSaved(projectId:string):void', 'onEffectRequest(effect:RevisionedEffectRequest):void', "onActorHandle?(handle:ActorHandle,reason?:'REPLACE'|'PROMOTE'):void", 'flushPendingInputFor(appId:string):void|Promise<void>', 'onMailboxWritable():void'],
   AcceptedAdmission: ["status:'ACCEPTED'", 'inputSeq?:number'],
   CoalescedAdmission: ["status:'COALESCED'"],
   BackpressureAdmission: ["status:'BACKPRESSURE'"],
   RejectedAdmission: ["status:'REJECTED'", 'reason:string']
 }
 const heritage = {
-  RevisionedFrameEnvelope: ['extendsFrameEnvelope,HostStateVersion'],
+  UiFrame: ['extendsFrameEnvelope,HostStateVersion'],
   RevisionedEffectRequest: ['extendsEffectRequest,HostStateVersion'],
   StateSnapshotEnvelope: ['extendsHostStateVersion']
 }
@@ -97,11 +97,11 @@ const sceneFrame: M.FrameEnvelope = { ...frame, scenes: [sceneDraw] }
 const worldFrame: M.SurfaceFrameEvent = { ...surface, worldOnly: true, worldStopping: true }
 const effect: M.EffectRequest = { appId: 'app', vmGeneration: 1, effectId: 3, kind: 'intent', rawTarget: 'target', params: ['name', 'value'], resultHandler: 'done', mode: 'future' }
 const version: M.HostStateVersion = { runtimeMode: 'LIVE_PERSISTENT', vmGeneration: 1, stateRevision: 3 }
-const revisionedFrame: M.RevisionedFrameEnvelope = { ...sceneFrame, ...version }
+const revisionedFrame: M.UiFrame = { ...sceneFrame, ...version }
 const revisionedEffect: M.RevisionedEffectRequest = { ...effect, ...version }
 const snapshot: M.StateSnapshotEnvelope = { ...version, appId: 'app', encoded: 'encoded' }
 const subscriber: M.AppSubscriber = {
-  onViewFrame(frame: M.RevisionedFrameEnvelope): void {},
+  onViewFrame(frame: M.UiFrame): void {},
   onError(kind: string, message: string, inputSeq?: number): void {},
   onStateSnapshot(encoded: string, snapshot?: M.StateSnapshotEnvelope): void {},
   onStateSaved(projectId: string): void {},
@@ -227,7 +227,7 @@ const invalid = [
   ['subscriber wrong actor handle', `subscriber.onActorHandle?.(frame)`],
   ['subscriber wrong actor handle reason', `subscriber.onActorHandle?.(handle, 'RECOVER')`],
   ['subscriber optional actor handle', `subscriber.onActorHandle(handle)`],
-  ['unrevisioned frame DTO', `const bad: M.RevisionedFrameEnvelope = frame`],
+  ['unrevisioned frame DTO', `const bad: M.UiFrame = frame`],
   ['unrevisioned effect DTO', `const bad: M.RevisionedEffectRequest = effect`],
   ['missing snapshot encoding', `const bad: M.StateSnapshotEnvelope = { ...version, appId: 'app' }`],
   ['missing snapshot app id', `const bad: M.StateSnapshotEnvelope = { ...version, encoded: 'encoded' }`],
@@ -240,7 +240,7 @@ const invalid = [
   ['subscriber writable takes no args', `subscriber.onMailboxWritable('app')`],
   ['subscriber method required', `const { onMailboxWritable, ...rest } = subscriber; const bad: M.AppSubscriber = rest`]
 ]
-for (const [type, value] of [['HostStateVersion', 'version'], ['RevisionedFrameEnvelope', 'revisionedFrame'],
+for (const [type, value] of [['HostStateVersion', 'version'], ['UiFrame', 'revisionedFrame'],
   ['RevisionedEffectRequest', 'revisionedEffect'], ['StateSnapshotEnvelope', 'snapshot']]) {
   for (const [field, invalidValue] of [['runtimeMode', "'LIVE'"], ['vmGeneration', "'1'"], ['stateRevision', "'3'"]]) {
     invalid.push([type + ' rejects invalid ' + field, `const bad: M.${type} = { ...${value}, ${field}: ${invalidValue} }`])
