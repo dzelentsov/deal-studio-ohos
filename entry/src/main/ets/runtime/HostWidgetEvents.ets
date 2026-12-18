@@ -10,93 +10,9 @@ import { validateWidgetSource, validateWidgetDescriptor, WidgetActionValidationE
 import { widgetBackground, APP_REFRESH_MIN_INTERVAL_MS, WIDGET_ACTION_MAX_MS } from './WidgetBackground'
 import type { WidgetBackgroundGrant } from './WidgetBackground'
 import { WidgetFrameError } from './WidgetFrameBuilder'
+import { HostWidgetActionDependencies, AppRefreshRequest, AppRefreshChain, WidgetEventChain, WidgetActionChain,
+  HeadlessAppRefreshCompletion } from './host/WidgetChains'
 
-export interface HostWidgetActionDiagnostic {
-  readonly action: WidgetAction
-  readonly outcome: 'executed' | 'stale' | 'rejected' | 'failed'
-  readonly reason: string
-  readonly settle?: WidgetSettleResult
-  readonly delivery?: WidgetSourceDeliveryResult
-}
-
-export interface HostWidgetActionDependencies {
-  active?: () => boolean
-  refreshTarget(action: WidgetAction): Promise<boolean>
-  targetCurrent(action: WidgetAction): boolean
-  prepareFrame(action: WidgetAction): Promise<LiveFrame | null>
-  holdSource(formId: string): SourceCardHold
-  respond(formId: string, response: 'touch' | 'committed' | 'stale', alive: () => boolean,
-    hold: SourceCardHold): Promise<WidgetSourceDeliveryResult>
-  effect(request: RevisionedEffectRequest): Promise<string>
-  diagnostic(event: HostWidgetActionDiagnostic): void
-  settleDeadlineMs: number
-  effectTimeoutMs: number
-  effectResultReserveMs: number
-}
-
-interface AppRefreshRequest {
-  projectId: string
-  resolveTarget: () => Promise<WidgetActionTarget | null>
-  isCurrent: () => boolean
-  settled: Promise<void>
-  cancelWait: (() => void) | null
-}
-
-export class WidgetEventChain {
-  grant: WidgetBackgroundGrant
-  deadline: number
-  failed: boolean = false
-  closed: boolean = false
-  expired: boolean = false
-  commitUncertainReported: boolean = false
-  effect: Promise<string> | null = null
-  cancelEffect: (() => void) | null = null
-  effectHandler: string = ''
-  /** An effect of the turn that has just committed could not be started (see widgetCommitted). */
-  effectRejected: boolean = false
-
-  constructor(grant: WidgetBackgroundGrant, deadline: number) {
-    this.grant = grant
-    this.deadline = deadline
-  }
-}
-
-export class WidgetActionChain extends WidgetEventChain {
-  action: WidgetAction
-  dependencies: HostWidgetActionDependencies
-  hold: SourceCardHold
-
-  constructor(action: WidgetAction, dependencies: HostWidgetActionDependencies, hold: SourceCardHold,
-      grant: WidgetBackgroundGrant, deadline: number) {
-    super(grant, deadline)
-    this.action = action
-    this.dependencies = dependencies
-    this.hold = hold
-  }
-}
-
-interface HeadlessAppRefreshCompletion {
-  appId: string
-  stamp: string
-  at: number
-}
-
-export class AppRefreshChain extends WidgetEventChain {
-  request: AppRefreshRequest
-  target: WidgetActionTarget
-  completed: boolean = false
-  succeeded: boolean = false
-  settled: () => void = (): void => {}
-  effectDeadline: number = Infinity
-
-  constructor(request: AppRefreshRequest, target: WidgetActionTarget, grant: WidgetBackgroundGrant, deadline: number) {
-    super(grant, deadline)
-    this.request = request
-    this.target = target
-  }
-
-  current(): boolean { return this.request.isCurrent() && this.target.current() }
-}
 
 export interface WidgetTurnActor {
   ready(): boolean

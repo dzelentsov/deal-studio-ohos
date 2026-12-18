@@ -18,14 +18,11 @@ import type { LoadResult, StateHeader, CommitResult, StateCleanupScope } from '.
 import { canonicalPayload, validateEncodedState, statePayloadBytes } from '../runtime/StateFileFormat'
 import { BytecodeModule, VirtualMachine, EmptyHostEnvironment, NULL_VALUE, decodeRuntimeValue } from './VeraInterpreter'
 import type { RuntimeValue } from './VeraInterpreter'
+import { STATE_MAX_BYTES } from '../runtime/shared/Limits'
+import type { ProjectRuntimeFlags } from '../runtime/shared/StateServices'
 
-export const STATE_MAX_BYTES: number = 1048576
-
-export interface ProjectRuntimeFlags {
-  vmJournal: boolean
-  journalMode: 'JOURNAL'
-}
-
+export { STATE_MAX_BYTES } from '../runtime/shared/Limits'
+export type { ProjectRuntimeFlags } from '../runtime/shared/StateServices'
 
 export class Project {
   id: string = ''
