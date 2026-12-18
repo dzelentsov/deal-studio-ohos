@@ -19,10 +19,11 @@
 
 import { http, connection } from '@kit.NetworkKit'
 import { hilog } from '@kit.PerformanceAnalysisKit'
+import { SOURCE_TARGET } from './VeraEffectTargets'
 
 const DOMAIN = 0x0000
 
-export const SOURCE_TARGET: string = 'Vera.Source.fetch'
+export { SOURCE_TARGET } from './VeraEffectTargets'
 export const SOURCE_MAX_FIGURES: number = 3
 const SOURCE_MAX_CHARS: number = 400000
 const VALUE_CHARS: number = 40

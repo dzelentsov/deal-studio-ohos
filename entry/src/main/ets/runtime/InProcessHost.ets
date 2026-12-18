@@ -1,5 +1,6 @@
 import { AppActor, AppActorCallbacks, AppActorCheckpoint, AppActorTurnError, AppActorTurnVersion } from './AppActor'
 import { store } from '../vera/ProjectStore'
+import { ProjectStoreStateServices } from './ProjectStoreStateServices'
 import { scheduleCardRefresh } from '../vera/FormUpdater'
 import type { CardRefreshSaveReason, WidgetActionTarget } from '../vera/FormUpdater'
 import type { ProjectStateLifecyclePort, ProjectStateScope, ProjectStateRemovalBarrier,
@@ -18,16 +19,17 @@ import { WidgetAction } from '../widget/WidgetAction'
 import { WidgetActionValidationError } from './WidgetActionValidation'
 import { SOURCE_TARGET, sourceFetch } from '../vera/VeraSource'
 import { WIDGET_EFFECT_TIMEOUT_MS } from './WidgetBackground'
-import { AppRefreshChain, HostWidgetEvents, WidgetActionChain, WidgetEventChain } from './HostWidgetEvents'
-import type { HostWidgetActionDependencies, HostWidgetEventsPort, WidgetActionEntryContext,
-  WidgetContinuationKind, WidgetEntryContext } from './HostWidgetEvents'
+import { AppRefreshChain, WidgetEventChain, WidgetActionChain } from './host/WidgetChains'
+import type { HostWidgetActionDependencies, HostWidgetActionDiagnostic } from './host/WidgetChains'
+import { HostWidgetEvents } from './HostWidgetEvents'
+import type { HostWidgetEventsPort, WidgetActionEntryContext, WidgetContinuationKind,
+  WidgetEntryContext } from './HostWidgetEvents'
 import { ActorRecord, HostLease, MailboxEntry, PendingEffect } from './HostRecords'
 import type { HostActor, HostActorFactory } from './HostRecords'
 import { HostPublication, makeRevisionedEffect, makeStateSnapshot, publicationCounter } from './HostPublication'
 import type { HostPublicationPort } from './HostPublication'
 import { attempt, chain, safe } from './HostTurnResult'
 
-export type { HostWidgetActionDependencies, HostWidgetActionDiagnostic } from './HostWidgetEvents'
 export type { HostActor, HostActorFactory } from './HostRecords'
 export type { HostPublicationFence } from './HostPublication'
 export { makeRevisionedFrame, makeRevisionedEffect, makeStateSnapshot, sameHostPublication } from './HostPublication'
@@ -100,6 +102,7 @@ export class InProcessHost implements EffectResultHost, ProjectStateLifecyclePor
   private disposeFailure: Error | null = null
   private disposePromise: Promise<void> | null = null
   private actorFactory: HostActorFactory | null
+  private stateServices: ProjectStoreStateServices = new ProjectStoreStateServices()
   private pending: number = 0
   private idleWaiters: (() => void)[] = []
   private cleanups: WeakMap<Object, Promise<void> | null> = new WeakMap<Object, Promise<void> | null>()
@@ -1703,7 +1706,7 @@ export class InProcessHost implements EffectResultHost, ProjectStateLifecyclePor
       },
       error: (kind: string, message: string): void => { if (owns()) { this.report(record, kind, message) } }
     }
-    actor = this.actorFactory === null ? new AppActor(callbacks, record) :
+    actor = this.actorFactory === null ? new AppActor(callbacks, record, this.stateServices) :
       this.actorFactory!(callbacks, record)
     record.actor = actor
   }

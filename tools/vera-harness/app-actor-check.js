@@ -111,6 +111,7 @@ function load(file) {
 }
 const vera = name => load(path.join(root, 'vera', name + '.ets'))
 const { AppActor } = load(path.join(root, 'runtime/AppActor.ets'))
+const { ProjectStoreStateServices } = load(path.join(root, 'runtime/ProjectStoreStateServices.ets'))
 const { StageTrace } = load(path.join(root, 'runtime/trace/StageTrace.ets'))
 const { compileVeraSource } = vera('VeraCompiler')
 const { VeraNumberValue, VeraStringValue } = vera('VeraInterpreter')
@@ -325,7 +326,7 @@ function probe({ onError, diagnostics = false } = {}) {
       error(kind, message, kind !== 'INIT' && !(kind === 'state' && message === 'STATE_RECOVERY'))
       if (onError) onError(kind, message, actor)
     }
-  }, events)
+  }, events, new ProjectStoreStateServices())
   StageTrace.configure(true, record => {
     if (diagnostics) events.push({ type: 'diagnostic', event: record.event, attributes: record.attributes })
     if (record.event === 'EXECUTE') events.push({ type: 'execute', entry: record.attributes.entry })

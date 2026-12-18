@@ -81,8 +81,11 @@ function inside(file, directory) {
 
 function captureFile(file, value) {
   const output = checkedPath(file)
+  // The committed baselines are the one place inside the repository a capture may be written.
+  const baselines = path.join(repository, 'tools', 'vera-harness', 'baselines')
   for (const directory of [repository, process.env.VERA_SOURCE_ROOT && path.resolve(process.env.VERA_SOURCE_ROOT)].filter(Boolean)) {
-    assert(!inside(output, fs.realpathSync(directory)), 'capture must be outside repository and source inputs')
+    assert(!inside(output, fs.realpathSync(directory)) || inside(output, baselines),
+      'capture must be outside repository and source inputs')
   }
   assert(!fs.existsSync(output) && !fs.lstatSync(output, {throwIfNoEntry: false}), 'capture refuses existing output (including symlinks)')
   const temporary = path.join(path.dirname(output), '.vera-stage-trace-' + crypto.randomBytes(16).toString('hex'))
