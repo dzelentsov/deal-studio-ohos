@@ -83,7 +83,7 @@ export interface SceneDraw {
 
 export interface FrameEnvelope {
   appId: string
-  vmGeneration: number
+  readonly vmGeneration: number
   frameSeq: number
   appliedSeq: number
   reveal: boolean
@@ -99,13 +99,13 @@ export interface HostStateVersion {
   readonly stateRevision: number
 }
 
-export interface RevisionedFrameEnvelope extends FrameEnvelope, HostStateVersion {
+export interface UiFrame extends FrameEnvelope, HostStateVersion {
   readonly vmGeneration: number
 }
 
 export interface EffectRequest {
   appId: string
-  vmGeneration: number
+  readonly vmGeneration: number
   effectId: number
   kind: string
   rawTarget: string
@@ -124,7 +124,7 @@ export interface StateSnapshotEnvelope extends HostStateVersion {
 }
 
 export interface AppSubscriber {
-  onViewFrame(frame: RevisionedFrameEnvelope): void
+  onViewFrame(frame: UiFrame): void
   onError(kind: string, message: string, inputSeq?: number): void
   onStateSnapshot(encoded: string, snapshot?: StateSnapshotEnvelope): void
   onStateSaved(projectId: string): void

@@ -2,7 +2,8 @@ import { abilityAccessCtrl, Callee, common } from '@kit.AbilityKit'
 import { process } from '@kit.ArkTS'
 import { rpc } from '@kit.IPCKit'
 import { WidgetActionAdmission, WidgetActionCaller, WidgetActionEvent, WidgetActionPort } from '../runtime/WidgetActionPort'
-import type { InProcessHost, HostWidgetActionDependencies, HostWidgetActionDiagnostic } from '../runtime/InProcessHost'
+import type { InProcessHost } from '../runtime/InProcessHost'
+import type { HostWidgetActionDependencies, HostWidgetActionDiagnostic } from '../runtime/host/WidgetChains'
 import { AcquireOptions, ProgramRef, RevisionedEffectRequest } from '../runtime/shared/Messages'
 import { WIDGET_EFFECT_TIMEOUT_MS } from '../runtime/WidgetBackground'
 import type { LiveFrame } from '../widget/CardModel'
@@ -125,12 +126,11 @@ async function enqueueWidgetAction(host: InProcessHost, event: WidgetActionEvent
     action.params.x !== undefined ? 'surface' : 'fixed'
   const diagnostic = (event: HostWidgetActionDiagnostic): void => {
     reported = true
-    const settle = event.settle
-    const reason = /^[A-Z][A-Z0-9_]{0,63}$/.test(event.reason) ? event.reason : event.reason.length === 0 ? '' : 'ACTION_FAILED'
+    const reason = 'ACTION_FAILED'
     try {
-      hilog.info(0, 'VERA', 'WIDGET_ACTION appId=%{public}s subtype=%{public}d kind=%{public}s outcome=%{public}s reason=%{public}s delivery=%{public}s durationMs=%{public}d settle=%{public}s steps=%{public}d work=%{public}d settleMs=%{public}d',
+      hilog.info(0, 'VERA', 'WIDGET_ACTION appId=%{public}s subtype=%{public}d kind=%{public}s outcome=%{public}s reason=%{public}s delivery=%{public}s durationMs=%{public}d',
         action.appId, action.subtype, kind, event.outcome, reason, event.delivery ?? '',
-        Math.max(0, Date.now() - started), settle?.outcome ?? 'none', settle?.steps ?? 0, settle?.work ?? 0, settle?.durationMs ?? 0)
+        Math.max(0, Date.now() - started))
     } catch {}
   }
   const reject = (reason: string): WidgetActionAdmission => {

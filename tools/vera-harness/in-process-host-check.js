@@ -2102,7 +2102,7 @@ test('frames and effects are detached plain DTOs and delivered frames never muta
   const subscriber = messages.statements.find(node => ts.isInterfaceDeclaration(node) && node.name.text === 'AppSubscriber')
   assert(subscriber)
   assert.deepEqual(subscriber.members.map(node => node.getText(messages).replace(/\s/g, '')), [
-    'onViewFrame(frame:RevisionedFrameEnvelope):void', 'onError(kind:string,message:string,inputSeq?:number):void',
+    'onViewFrame(frame:UiFrame):void', 'onError(kind:string,message:string,inputSeq?:number):void',
     'onStateSnapshot(encoded:string,snapshot?:StateSnapshotEnvelope):void', 'onStateSaved(projectId:string):void',
     'onEffectRequest(effect:RevisionedEffectRequest):void', "onActorHandle?(handle:ActorHandle,reason?:'REPLACE'|'PROMOTE'):void",
     'flushPendingInputFor(appId:string):void|Promise<void>', 'onMailboxWritable():void'
@@ -3114,8 +3114,9 @@ async function until(predicate) {
 function delayedActors() {
   const actors = []
   const { AppActor } = load(path.join(root, 'runtime/AppActor.ets'))
+  const { ProjectStoreStateServices } = load(path.join(root, 'runtime/ProjectStoreStateServices.ets'))
   const factory = (callbacks, owner) => {
-    const real = new AppActor(callbacks, owner)
+    const real = new AppActor(callbacks, owner, new ProjectStoreStateServices())
     const control = { real, callbacks, owner, calls: [], gates: new Map(), facade: {} }
     control.hold = method => {
       const gate = deferred()

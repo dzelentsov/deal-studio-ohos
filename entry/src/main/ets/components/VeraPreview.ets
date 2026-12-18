@@ -32,7 +32,7 @@ import { WorldBox, WorldPick, WorldGesture, playerOf } from './VeraWorld3D'
 import { SimEvent } from '../vera/VeraPhysics'
 import { StageTrace } from '../runtime/trace/StageTrace'
 import { InProcessHost, HostOperationFailure } from '../runtime/InProcessHost'
-import { ProgramRef, AcquireOptions, EffectRequest, ActorHandle, AppSubscriber, RevisionedFrameEnvelope,
+import { ProgramRef, AcquireOptions, EffectRequest, ActorHandle, AppSubscriber, UiFrame,
   RevisionedEffectRequest, StateSnapshotEnvelope, HostStateVersion,
   InputPayload, InputEvent, DrawRequest, TickEvent, SurfaceFrameEvent, AdmissionResult } from '../runtime/shared/Messages'
 import { HostEffectsBridge, HostEffectsBinding, EffectResultHost } from '../runtime/HostEffectsBridge'
@@ -62,7 +62,7 @@ function scenePayload(kind: string, body: string, other: string, x: number, y: n
 }
 
 class PreviewSubscriber implements AppSubscriber {
-  private viewFrame: (frame: RevisionedFrameEnvelope) => void
+  private viewFrame: (frame: UiFrame) => void
   private errorHandler: (kind: string, message: string, inputSeq?: number) => void
   private stateSnapshot: (encoded: string, snapshot?: StateSnapshotEnvelope) => void
   private stateSaved: (projectId: string) => void
@@ -72,7 +72,7 @@ class PreviewSubscriber implements AppSubscriber {
   private actorHandle: (handle: ActorHandle, reason?: 'REPLACE' | 'PROMOTE') => void
 
   constructor(
-    viewFrame: (frame: RevisionedFrameEnvelope) => void,
+    viewFrame: (frame: UiFrame) => void,
     errorHandler: (kind: string, message: string, inputSeq?: number) => void,
     stateSnapshot: (encoded: string, snapshot?: StateSnapshotEnvelope) => void,
     stateSaved: (projectId: string) => void,
@@ -91,7 +91,7 @@ class PreviewSubscriber implements AppSubscriber {
     this.actorHandle = actorHandle
   }
 
-  onViewFrame(frame: RevisionedFrameEnvelope): void { this.viewFrame(frame) }
+  onViewFrame(frame: UiFrame): void { this.viewFrame(frame) }
   onError(kind: string, message: string, inputSeq?: number): void {
     this.errorHandler(kind, message, inputSeq)
   }
@@ -564,7 +564,7 @@ export struct VeraPreview {
   private lastAppliedSeq: number = 0
   private observedErrors: Set<number> = new Set<number>()
   private inFlight: FieldAction | null = null
-  private deferredFrames: RevisionedFrameEnvelope[] = []
+  private deferredFrames: UiFrame[] = []
   private postDrain: boolean = false
   private postEdits: boolean = false
   private postingEffect: boolean = false
@@ -893,7 +893,7 @@ export struct VeraPreview {
       subscriberGeneration === this.subscriberGeneration
 
     return new PreviewSubscriber(
-      (frame: RevisionedFrameEnvelope): void => {
+      (frame: UiFrame): void => {
         if (current()) { this.acceptFrame(frame) }
       },
 
@@ -1721,7 +1721,7 @@ export struct VeraPreview {
     for (let frame of frames) { this.acceptFrame(frame) }
   }
 
-  private acceptFrame(frame: RevisionedFrameEnvelope): void {
+  private acceptFrame(frame: UiFrame): void {
     if (!Number.isSafeInteger(frame.frameSeq) || frame.frameSeq < 0 || frame.frameSeq >= Number.MAX_SAFE_INTEGER ||
         !Number.isSafeInteger(frame.appliedSeq) || frame.appliedSeq < 0 || frame.appliedSeq >= Number.MAX_SAFE_INTEGER ||
         (frame.appId === this.frameAppId && (frame.vmGeneration < this.frameVmGeneration ||

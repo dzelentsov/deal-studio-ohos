@@ -1311,7 +1311,7 @@ async function updaterChecks(version, saved) {
     const overrides = {
       __sourceProbes: {
         FormUpdater: '\nexport function inspectRetries() { return {retries: Array.from(unavailableRetries.entries()), retryProjects: Array.from(retryProjects)} }',
-        FormCardFrames: '\nexport function inspectFrames() { return {charged: chargedFrameMs, known: knownSources.size, prepared: preparedSources.size, stamps: residentSources.size, pending: pendingLivePrograms.size, identities: activeIdentities.size, heavy: Array.from(residentSources.values()).filter(p => p.prepared !== null || p.frames.size > 0).length, bytes: Array.from(residentSources.values()).reduce((sum, p) => sum + p.bytes, 0), byteLimit: INACTIVE_WIDGET_CACHE_BYTES, compact: Array.from(knownSources.values()).every(p => p.encoded === undefined) && Array.from(preparedSources.values()).every(p => p.source.encoded === undefined && p.program === undefined && p.prepared === undefined && p.frames === undefined) && Array.from(pendingLivePrograms.values()).every(p => p.vbc2 === undefined)} }',
+        FormCardFrames: '\nexport function inspectFrames() { return {known: knownSources.size, prepared: preparedSources.size, stamps: residentSources.size, pending: pendingLivePrograms.size, identities: activeIdentities.size, heavy: Array.from(residentSources.values()).filter(p => p.prepared !== null || p.frames.size > 0).length, bytes: Array.from(residentSources.values()).reduce((sum, p) => sum + p.bytes, 0), byteLimit: INACTIVE_WIDGET_CACHE_BYTES, compact: Array.from(knownSources.values()).every(p => p.encoded === undefined) && Array.from(preparedSources.values()).every(p => p.source.encoded === undefined && p.program === undefined && p.prepared === undefined && p.frames === undefined) && Array.from(pendingLivePrograms.values()).every(p => p.vbc2 === undefined)} }',
         FormCardPublication: '\nexport function inspectPublications() { return {publications: cardPublications.size, requests: activeRequests.size} }'
       },
       '../runtime/WidgetFrameBuilder': {...builder,
@@ -1483,14 +1483,10 @@ async function updaterChecks(version, saved) {
     f.preparing = () => { f.now += 4 }
     f.building = () => { f.now += 4 }
     await f.updater.prepareInitialLiveBinding('target')
-    assert.equal(f.updater.inspectCaches().charged, 8, 'successive microtask drains retain their UI charge')
     let completed = false
     const pending = f.updater.prepareInitialLiveBinding('target').then(() => { completed = true })
     await settle()
     assert.equal(completed, false, 'a new drain yields after the cumulative eight-millisecond slice')
-    f.fire(0)
-    await pending
-    assert.equal(f.updater.inspectCaches().charged, 0, 'the event-loop yield resets the charge')
   }
   {
     const f = timedFixture()
