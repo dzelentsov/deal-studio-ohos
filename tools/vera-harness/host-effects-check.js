@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const ts = require(process.env.VERA_TYPESCRIPT_PATH || 'typescript')
+const { createHost } = require('./host-under-test')
 const root = path.resolve(process.env.VERA_SOURCE_ROOT || path.join(__dirname, '../../entry/src/main/ets'))
 const cache = new Map()
 const worker = require('./state-io-check').createWorkerFixture('/effects-fixture/vera')
@@ -236,7 +237,7 @@ function input(handle, action, value = 0, kind = 'HANDLER') {
 }
 function harness(options = {}) {
   const { AppActor } = runtime('AppActor')
-  const host = new InProcessHost(() => now, (callbacks, owner) => {
+  const host = createHost(InProcessHost, () => now, (callbacks, owner) => {
     const { ProjectStoreStateServices } = runtime('ProjectStoreStateServices')
     const actor = new AppActor(callbacks, owner, new ProjectStoreStateServices())
     return new Proxy(actor, { get(target, key) {

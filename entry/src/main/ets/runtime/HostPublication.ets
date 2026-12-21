@@ -2,19 +2,16 @@ import type { AppActorTurnVersion } from './AppActor'
 import type { AppSubscriber, DrawRequest, EffectRequest, FrameEnvelope, HostStateVersion,
   RevisionedEffectRequest, UiFrame, RuntimeMode, SceneDraw, StateSnapshotEnvelope } from './shared/Messages'
 import type { VeraUiNode } from '../vera/VeraUi'
-import type { GfxOp } from '../vera/VeraGfx'
 import type { WorldSpec } from '../vera/VeraScene'
 import { StageTrace } from './trace/StageTrace'
 import type { StageTraceAttributes } from './trace/StageTrace'
 import type { WidgetEventChain } from './host/WidgetChains'
 import type { ActorRecord, HostLease, MailboxEntry } from './HostRecords'
-import { attempt, chain, safe } from './HostTurnResult'
+import type { HostActor } from './shared/HostActor'
+import { FrameBuilder, FrameBuildHooks } from './shared/FrameBuilder'
+import type { FrameContent } from './shared/FrameBuilder'
+import { attempt, chain, safe } from './shared/HostTurnResult'
 
-interface SurfaceGfx {
-  nodeId: number
-  surfaceRevision: number
-  ops: GfxOp[]
-}
 
 export interface HostPublicationFence {
   readonly incarnation: Object
@@ -113,6 +110,36 @@ export function sameHostPublication(captured: HostPublicationFence, current: Hos
     publicationCounter(captured.vmGeneration) && captured.vmGeneration === current.vmGeneration
 }
 
+interface FrameGfxEntry {
+  nodeId: number
+}
+
+function mergeGfx(previous: Object[], incoming: Object[]): Object[] {
+  let result: Object[] = previous.slice()
+  for (let i = 0; i < incoming.length; i++) {
+    let nodeId = (incoming[i] as FrameGfxEntry).nodeId
+    let found = -1
+    for (let j = 0; j < result.length; j++) {
+      if ((result[j] as FrameGfxEntry).nodeId === nodeId) { found = j; break }
+    }
+    if (found >= 0) { result[found] = incoming[i] } else { result.push(incoming[i]) }
+  }
+  return result
+}
+
+/** §12.1: a draw-only frame keeps the cached view and scenes and merges gfx per nodeId. */
+export function mergeLastFrame(previous: UiFrame | null, frame: UiFrame): UiFrame {
+  if (previous === null || previous.vmGeneration !== frame.vmGeneration || frame.view !== null) { return frame }
+  let merged: UiFrame = {
+    appId: frame.appId, vmGeneration: frame.vmGeneration, runtimeMode: frame.runtimeMode,
+    stateRevision: frame.stateRevision, frameSeq: frame.frameSeq, appliedSeq: frame.appliedSeq,
+    reveal: previous.reveal, view: previous.view, gfx: mergeGfx(previous.gfx, frame.gfx),
+    timing: frame.timing.slice()
+  }
+  if (previous.scenes !== undefined) { merged.scenes = previous.scenes }
+  return merged
+}
+
 export class HostPublication {
   private readonly port: HostPublicationPort
 
@@ -130,18 +157,6 @@ export class HostPublication {
     let fence: HostPublicationFence = { incarnation: record.actor!, appId: record.appId, runtimeMode: record.options.mode,
       vmGeneration: record.vmGeneration }
     return fence
-  }
-
-  private read<T>(record: ActorRecord, kind: string, run: () => T | Promise<T>): T | Promise<T> {
-    let previous = record.readKind
-    record.readKind = kind
-    return attempt<T>(() => chain(run(), (value: T): T => {
-      record.readKind = previous
-      return value
-    }), (error: Error): T => {
-      record.readKind = previous
-      throw error
-    })
   }
 
   render(record: ActorRecord, reveal: boolean,
@@ -169,14 +184,16 @@ export class HostPublication {
       }
       return this.ownsDelivery(record, owner, true)
     }
-    return attempt<void>(() => chain(this.read(record, 'view', () => actor.view()), (view: VeraUiNode | null) => {
+    let builder = this.frameBuilder(record, owner)
+    return attempt<void>(() => chain(builder.view(actor), (view: VeraUiNode | null) => {
       if (!current()) { return }
       if (view === null && record.requiringFirstFrame) {
         this.failFirstFrame(record)
         return
       }
       if (owner.subscriber === null) { record.frameSeq++; return }
-      return this.deliverFrame(record, view, [], reveal, [0, 0, this.port.now() - started], version, owner)
+      return this.renderFrame(record, owner, actor, builder, view, [], reveal,
+        [0, 0, this.port.now() - started], version)
     }), (error: Error): void => {
       if (!current()) { return }
       this.failFirstFrame(record)
@@ -197,98 +214,75 @@ export class HostPublication {
   surfaceRender(record: ActorRecord, draws: DrawRequest[], withView: boolean,
       handlersMs: number): void | Promise<void> {
     if (this.port.disposed() || record.destroyed) { return }
-    let gfx: Object[] = []
     let actor = record.actor!
     let owner = this.deliveryOwner(record)
     let version = this.hostVersion(record)
     let started = this.port.now()
-    let current: DrawRequest | null = null
-    let drawNext = (index: number): void | Promise<void> => {
-      for (let i = index; i < draws.length; i++) {
-        if (this.port.disposed() || record.destroyed || record.actor !== actor) { return }
-        let draw = draws[i]
-        current = draw
-        let ops = this.read(record, 'draw', () => actor.draw(draw.entry))
-        let append = (value: GfxOp[]): void => {
-          let item: SurfaceGfx = { nodeId: draw.nodeId, surfaceRevision: draw.surfaceRevision, ops: value }
-          gfx.push(item)
-          let trace: StageTraceAttributes = { nodeId: draw.nodeId, result: 'OK' }
-          StageTrace.emit(record, 'DRAW', trace)
-        }
-        if (ops instanceof Promise) { return chain(ops, (value: GfxOp[]) => {
-          append(value)
-          return drawNext(i + 1)
-        }) }
-        append(ops)
-      }
-    }
+    let builder = this.frameBuilder(record, owner)
+    let gfx: Object[] = []
     let failed = false
-    return chain(attempt<void>(() => drawNext(0), (error: Error): void => {
+    return chain(attempt<Object[]>(() => builder.draws(actor, draws), (error: Error): Object[] => {
       failed = true
-      if (!this.ownsDelivery(record, owner)) { return }
-      if (current !== null) {
-        let trace: StageTraceAttributes = { nodeId: current.nodeId, result: 'ERROR' }
-        StageTrace.emit(record, 'DRAW', trace)
-      }
+      if (!this.ownsDelivery(record, owner)) { return [] }
       actor.clearEffects()
       this.port.report(record, 'draw', error.message)
-    }), () => {
+      return []
+    }), (built: Object[]) => {
+      gfx = built
       if (failed || !this.ownsDelivery(record, owner)) { return }
       let drawMs = this.port.now() - started
       started = this.port.now()
-      let view = withView ? attempt<VeraUiNode | null>(() => this.read(record, 'view', () => actor.view()), (error: Error): null => {
-        if (this.ownsDelivery(record, owner)) { this.port.report(record, 'view', error.message) }
+      let view = withView ? attempt<VeraUiNode | null>(() => builder.view(actor), (error: Error): null => {
+         if (this.ownsDelivery(record, owner)) { this.port.report(record, 'view', error.message) }
         return null
       }) : null
       return chain(view, (node: VeraUiNode | null) => {
         if (!this.ownsDelivery(record, owner) || withView && node === null && gfx.length === 0) { return }
-        return this.deliverFrame(record, node, gfx, false, [handlersMs, drawMs, this.port.now() - started], version, owner)
+        return this.renderFrame(record, owner, actor, builder, node, gfx, false,
+          [handlersMs, drawMs, this.port.now() - started], version)
       })
     })
   }
 
-  private deliverFrame(record: ActorRecord, view: Object | null, gfx: Object[], reveal: boolean,
-      timing: number[], version: HostStateVersion = this.hostVersion(record),
-      owner: HostDeliveryOwner = this.deliveryOwner(record)): void | Promise<void> {
+  private frameBuilder(record: ActorRecord, owner: HostDeliveryOwner): FrameBuilder {
+    let actor = record.actor
+    return new FrameBuilder(new FrameBuildHooks(
+      (kind: string): string => {
+        let previous = record.readKind
+        record.readKind = kind
+        return previous
+      },
+      (): boolean => !this.port.disposed() && !record.destroyed && record.actor !== null && record.actor === actor,
+      (): boolean => !this.port.disposed() && !record.destroyed && record.actor === actor &&
+        this.ownsDelivery(record, owner, false, false),
+      (): boolean => this.ownsDelivery(record, owner),
+      (nodeId: number, result: 'OK' | 'ERROR'): void => {
+        let trace: StageTraceAttributes = { nodeId: nodeId, result: result }
+        StageTrace.emit(record, 'DRAW', trace)
+      }))
+  }
+
+  private renderFrame(record: ActorRecord, owner: HostDeliveryOwner, actor: HostActor, builder: FrameBuilder,
+      view: VeraUiNode | null, gfx: Object[], reveal: boolean, timing: number[],
+      version: HostStateVersion): void | Promise<void> {
     if (!this.ownsDelivery(record, owner)) { return }
     let fence = owner.fence
     let subscriber = owner.subscriber!
     let appliedSeq = record.appliedSeq
-    let actor = record.actor!
-    let scenes: SceneDraw[] = []
-    let nodes: VeraUiNode[] = view === null ? [] : [view as VeraUiNode]
-    let nextId = 1
-    let buildNext = (): void | Promise<void> => {
-      while (nodes.length > 0) {
-        if (this.port.disposed() || record.destroyed || record.actor !== actor || !this.ownsDelivery(record, owner, false, false)) { return }
-        let node = nodes.pop()!
-        node.id = nextId++
-        for (let index = node.children.length - 1; index >= 0; index--) { nodes.push(node.children[index]) }
-        if (node.kind === 'world') {
-          if (!this.ownsDelivery(record, owner)) { return }
-          let spec = this.read(record, 'world', () => actor.buildScene(node.label))
-          let nodeId = node.id
-          if (spec instanceof Promise) {
-            return chain(spec, (value: WorldSpec) => {
-              if (!this.ownsDelivery(record, owner)) { return }
-              let scene: SceneDraw = { nodeId: nodeId, spec: value }
-              scenes.push(scene)
-              return buildNext()
-            })
-          }
-          let scene: SceneDraw = { nodeId: nodeId, spec: spec }
-          scenes.push(scene)
-        }
-      }
-    }
-    return attempt<void>(() => chain(buildNext(), () => {
+    return attempt<void>(() => chain(builder.content(actor, view, gfx), (content: FrameContent) => {
       if (this.port.disposed() || record.destroyed || record.actor !== actor) { return }
       if (!this.ownsDelivery(record, owner)) { return }
       let envelope: FrameEnvelope = { appId: fence.appId, vmGeneration: version.vmGeneration,
         frameSeq: ++record.frameSeq, appliedSeq: appliedSeq, reveal: reveal,
-        view: view, gfx: gfx, timing: timing, scenes: view === null ? undefined : scenes }
+        view: content.view, gfx: content.gfx, timing: timing,
+        scenes: content.view === null ? undefined : content.scenes }
       let frame = makeRevisionedFrame(envelope, version)
-      StageTrace.frame(record, view, reveal)
+      if (!this.frameSequenceAdvances(record, frame)) {
+        StageTrace.emit(record, 'FRAME_DROPPED', { result: 'SEQUENCE' })
+        return
+      }
+      record.lastFrame = mergeLastFrame(record.lastFrame, frame)
+      StageTrace.frame(record, content.view, reveal)
       this.deliver(record, () => subscriber.onViewFrame(frame), owner)
     }), (error: Error): void => {
       if (!this.ownsDelivery(record, owner)) { return }
@@ -296,6 +290,12 @@ export class HostPublication {
       this.failFirstFrame(record)
       this.port.report(record, 'WORLD', 'World error: ' + error.message)
     })
+  }
+
+  /** frameSeq must rise within a vmGeneration; a frame that breaks this is dropped, never reported as a program error. */
+  private frameSequenceAdvances(record: ActorRecord, frame: UiFrame): boolean {
+    let cached = record.lastFrame
+    return cached === null || cached.vmGeneration !== frame.vmGeneration || frame.frameSeq > cached.frameSeq
   }
 
   deliveryOwner(record: ActorRecord): HostDeliveryOwner {

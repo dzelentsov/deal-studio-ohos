@@ -11,6 +11,8 @@ export interface AcquireOptions {
   mode: RuntimeMode
   persistKey: string
   seedState: string
+  /** Router hint only: a chat actor that may go live must start on InProcessHost. */
+  mayGoLive?: boolean
 }
 
 export interface ActorHandle {

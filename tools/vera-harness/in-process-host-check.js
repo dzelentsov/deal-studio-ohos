@@ -5,6 +5,7 @@ const path = require('node:path')
 const ts = require(process.env.VERA_TYPESCRIPT_PATH || 'typescript')
 const crypto = require('node:crypto')
 const { TextEncoder, TextDecoder } = require('node:util')
+const { createHost } = require('./host-under-test')
 const root = path.resolve(process.env.VERA_SOURCE_ROOT || path.join(__dirname, '../../entry/src/main/ets'))
 const cache = new Map()
 let records = []
@@ -134,8 +135,8 @@ function load(file) {
   return module.exports
 }
 const vera = name => load(path.join(root, 'vera', name + '.ets'))
-const { InProcessHost, makeRevisionedFrame, makeRevisionedEffect, makeStateSnapshot,
-  sameHostPublication } = load(path.join(root, 'runtime/InProcessHost.ets'))
+const { InProcessHost } = load(path.join(root, 'runtime/InProcessHost.ets'))
+const { makeRevisionedFrame, makeRevisionedEffect, sameHostPublication, makeStateSnapshot } = load(path.join(root, 'runtime/HostPublication.ets'))
 const { widgetBackground } = load(path.join(root, 'runtime/WidgetBackground.ets'))
 const { compileVeraSource } = vera('VeraCompiler')
 const { veraStateStamp } = vera('VeraStateStamp')
@@ -347,7 +348,7 @@ function external(program, value, key = 'project/version') {
     stamp: program.stamp }, value))
 }
 function host(factory = null, stateSaved) {
-  const h = new InProcessHost(() => now, factory, stateSaved)
+  const h = createHost(InProcessHost, () => now, factory, stateSaved)
   hosts.push(h)
   return h
 }
@@ -2095,7 +2096,7 @@ test('frames and effects are detached plain DTOs and delivered frames never muta
   const member = (owner, name) => owner.members.find(node => node.name?.getText() === name).getText()
   assert.match(member(publicationClass, 'ownsDelivery'), /sameHostPublication\(owner\.fence, this\.publicationFence\(record\)\)/)
   assert.match(member(publicationClass, 'deliver'), /this\.ownsDelivery\(record, owner\)/)
-  assert.match(member(publicationClass, 'deliverFrame'), /makeRevisionedFrame\([\s\S]*version\)/)
+  assert.match(member(publicationClass, 'renderFrame'), /makeRevisionedFrame\([\s\S]*version\)/)
   assert.match(member(hostClass, 'deliverEffects'), /makeRevisionedEffect\([\s\S]*version\)/)
   assert.match(member(hostClass, 'createActor'), /makeStateSnapshot\(record\.appId, encoded, this\.publication\.hostVersion\(record, version\)\)/)
   const messages = parse('runtime/shared/Messages.ets')
@@ -2133,6 +2134,38 @@ test('frames and effects are detached plain DTOs and delivered frames never muta
   const sceneSaved = JSON.stringify(sceneCopy)
   scene.scenes[0].spec.bodies[0].position[0] = 999
   assert.equal(JSON.stringify(sceneCopy), sceneSaved)
+})
+
+test('last-frame cache tracks the accepted frame and resets with a replaced generation', async () => {
+  const h = host(), p = probe(), a = await acquire(h, p)
+  const record = [...h.records].find(value => value.appId === a.appId)
+  assert(record && record.lastFrame)
+  assert.equal(record.lastFrame.vmGeneration, a.vmGeneration)
+  assert.equal(record.lastFrame.frameSeq, latest(p).frameSeq)
+  const staleOwner = h.publication.deliveryOwner(record)
+  let delivered = 0
+  h.publication.deliver(record, () => { delivered++ }, staleOwner)
+  assert.equal(delivered, 1)
+  const b = await finish(h.replaceProgram(a, programs.newer, options()))
+  assert.equal([...h.records].find(value => value.appId === b.appId), record)
+  assert(record.lastFrame)
+  assert.equal(record.lastFrame.vmGeneration, b.vmGeneration)
+  assert.equal(record.lastFrame.frameSeq, 1)
+  assert.equal(record.lastFrame.view.text, 'n=5')
+  h.publication.deliver(record, () => { delivered++ }, staleOwner)
+  assert.equal(delivered, 1)
+  assert.equal(h.publication.frameSequenceAdvances(record, record.lastFrame), false)
+  assert.equal(h.publication.frameSequenceAdvances(record,
+    { ...record.lastFrame, frameSeq: record.lastFrame.frameSeq + 1 }), true)
+})
+
+test('copyOptions copies mayGoLive only when it is defined', () => {
+  const h = host()
+  const base = { mode: 'PREVIEW', persistKey: '', seedState: '' }
+  assert.deepEqual(h.copyOptions(base), base)
+  assert.equal('mayGoLive' in h.copyOptions(base), false)
+  assert.equal(h.copyOptions({ ...base, mayGoLive: false }).mayGoLive, false)
+  assert.equal(h.copyOptions({ ...base, mayGoLive: true }).mayGoLive, true)
 })
 
 test('stale effect results after release and replacement are rejected without executing VM', async () => {
@@ -5074,7 +5107,7 @@ function settleTick(state: AppState, ms: number): AppState {
 }
 `)
   const { actors, factory } = delayedActors(), scheduled = [], responses = []
-  const h = new InProcessHost(() => now, factory, projectId => scheduled.push(projectId))
+  const h = createHost(InProcessHost, () => now, factory, projectId => scheduled.push(projectId))
   hosts.push(h)
   const p = probe(), a = await acquire(h, p, program, persistent())
   const f = widgetFixture(h, a, [{ kind: 'fixed', handler: 'add', value: 2 }], {
