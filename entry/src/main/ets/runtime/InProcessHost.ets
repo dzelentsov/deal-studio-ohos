@@ -13,7 +13,7 @@ import { HostEffect } from '../vera/VeraUi'
 import { pointerValue } from '../vera/VeraGfx'
 import { sceneEventValue } from '../vera/VeraScene'
 import { StageTrace } from './trace/StageTrace'
-import { EffectResultHost } from './HostEffectsBridge'
+import type { ExecutionHost, ReleaseOptions } from './ExecutionHost'
 import type { StateSnapshot } from './shared/StatePort'
 import { WidgetAction } from '../widget/WidgetAction'
 import { WidgetActionValidationError } from './WidgetActionValidation'
@@ -25,14 +25,12 @@ import { HostWidgetEvents } from './HostWidgetEvents'
 import type { HostWidgetEventsPort, WidgetActionEntryContext, WidgetContinuationKind,
   WidgetEntryContext } from './HostWidgetEvents'
 import { ActorRecord, HostLease, MailboxEntry, PendingEffect } from './HostRecords'
-import type { HostActor, HostActorFactory } from './HostRecords'
+import type { HostActor } from './shared/HostActor'
+import type { HostActorFactory } from './HostRecords'
 import { HostPublication, makeRevisionedEffect, makeStateSnapshot, publicationCounter } from './HostPublication'
 import type { HostPublicationPort } from './HostPublication'
-import { attempt, chain, safe } from './HostTurnResult'
+import { attempt, chain, safe } from './shared/HostTurnResult'
 
-export type { HostActor, HostActorFactory } from './HostRecords'
-export type { HostPublicationFence } from './HostPublication'
-export { makeRevisionedFrame, makeRevisionedEffect, makeStateSnapshot, sameHostPublication } from './HostPublication'
 
 export class HostOperationFailure extends Error {
   readonly code: string
@@ -47,10 +45,6 @@ export class HostOperationFailure extends Error {
     this.cause = cause
     this.handleInvalidated = handleInvalidated
   }
-}
-
-interface ReleaseOptions {
-  saveState?: boolean
 }
 
 class HostStateRemovalBarrier implements ProjectStateRemovalBarrier {
@@ -85,7 +79,7 @@ class HostStateRecoveryBarrier implements ProjectStateRecoveryBarrier {
   release(): void {}
 }
 
-export class InProcessHost implements EffectResultHost, ProjectStateLifecyclePort {
+export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
   private static instance: InProcessHost | null = null
   private now: () => number
   private registry: Map<string, ActorRecord> = new Map<string, ActorRecord>()
@@ -759,8 +753,11 @@ export class InProcessHost implements EffectResultHost, ProjectStateLifecyclePor
   }
 
   private copyOptions(options: AcquireOptions): AcquireOptions {
-    return { mode: options.mode, persistKey: options.mode === 'LIVE_PERSISTENT' ? options.persistKey : '',
+    let copy: AcquireOptions = { mode: options.mode,
+      persistKey: options.mode === 'LIVE_PERSISTENT' ? options.persistKey : '',
       seedState: options.mode === 'PREVIEW' ? '' : options.seedState }
+    if (options.mayGoLive !== undefined) { copy.mayGoLive = options.mayGoLive }
+    return copy
   }
 
   private drawKey(draw: DrawRequest): string {
@@ -1376,6 +1373,7 @@ export class InProcessHost implements EffectResultHost, ProjectStateLifecyclePor
     let oldOptions = record.options
     let oldGeneration = record.vmGeneration
     let oldFrameSeq = record.frameSeq
+    let oldLastFrame = record.lastFrame
     let oldAppliedSeq = record.appliedSeq
     let oldFirstFrameFailed = record.firstFrameFailed
     let oldRevision = record.stateRevision
@@ -1422,6 +1420,7 @@ export class InProcessHost implements EffectResultHost, ProjectStateLifecyclePor
             record.retiring = oldActor
             record.program = entry.program!
             record.frameSeq = 0
+            record.lastFrame = null
             this.createActor(record)
             return record.actor!.initialize(record.program, options, false)
           }
@@ -1510,6 +1509,7 @@ export class InProcessHost implements EffectResultHost, ProjectStateLifecyclePor
       record.stateRevision = oldRevision
       record.durable = oldDurable
       record.frameSeq = oldFrameSeq
+      record.lastFrame = oldLastFrame
       record.appliedSeq = oldAppliedSeq
       record.firstFrameFailed = oldFirstFrameFailed
       if (!this.disposed && !record.destroyed) { this.registry.set(oldAppId, record) }
@@ -1614,6 +1614,7 @@ export class InProcessHost implements EffectResultHost, ProjectStateLifecyclePor
     record.vmGeneration = next.vmGeneration
     record.stateRevision = next.stateRevision
     if (!changed) { return }
+    record.lastFrame = null
     record.effects.clear()
     let renewed: HostLease[] = []
     record.leases.forEach((lease: HostLease): void => {

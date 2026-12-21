@@ -1,5 +1,14 @@
 # Changelog
 
+## Worker Thread backend: Stage 2 ΓÇö Steps 0ΓÇô1 implemented
+
+- Step 0: captured the golden VM (`baselines/golden-vm.json`) and orchestration (`baselines/orchestration.json`) traces as the regression reference; both baseline tools now allow writes only under `tools/vera-harness/baselines/` and still reject other harness paths.
+- Step 1: extracted `ExecutionHost`, `ActorPorts`, `ActorEnv` and `UiFrame`; `InProcessHost` now conforms to `ExecutionHost`, and `AcquireOptions.mayGoLive` carries the router hint. `StateStorage` is the existing `StateStoragePort`, and `HostPolicy.maxMessageBytes` (256 KiB) was added.
+- Parametrized the Stage 1 and 1B suites by host through `tools/vera-harness/host-under-test.js` (InProcessHost today, WorkerHost slot reserved), and extended the 1B static guard to allow `StateIo.*` in `runtime/worker/StateIoDirect.ets`.
+- Frame output now has one path: `runtime/shared/FrameBuilder.ets` is the only caller of `view`/`draw`/`buildScene`, `HostPublication.emitFrame` owns revisioning and delivery, and `HostActor` moved to `runtime/shared` so `AppActor` no longer imports host modules.
+- Added the per-actor last-frame cache (write-only in this step, reset on REPLACE/generation change), a strict `frameSeq`-per-generation assertion, and `tools/vera-harness/frame-boundary-check.js` to keep the frame/host boundary enforced.
+- Verification: `in-process-host-check` 268/268, `host-effects-check` 243/243, `frame-boundary-check` ok, golden-VM and orchestration baselines match. No behaviour change.
+
 ## Widget Snapshot Pipeline: Stage 1C — implemented; action delivery and strict Form rendering enabled, acceptance pending
 
 ### Status

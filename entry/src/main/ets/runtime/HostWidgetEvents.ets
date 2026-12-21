@@ -1,10 +1,10 @@
 import { AppActorTurnError } from './AppActor'
-import type { AppActorTurnCall, WidgetActorResult, WidgetSettleResult } from './AppActor'
 import type { SourceCardHold, WidgetActionTarget } from '../vera/FormUpdater'
 import { VeraStringValue } from '../vera/VeraInterpreter'
 import type { LiveFrame } from '../widget/CardModel'
 import type { WidgetAction, WidgetSourceDeliveryResult } from '../widget/WidgetAction'
 import type { ActorHandle, BackpressureAdmission, RejectedAdmission, RevisionedEffectRequest } from './shared/Messages'
+import type { WidgetTurnActor, AppActorTurnCall, WidgetActorResult, WidgetSettleResult } from './shared/HostActor'
 import type { StateSnapshot } from './shared/StatePort'
 import { validateWidgetSource, validateWidgetDescriptor, WidgetActionValidationError } from './WidgetActionValidation'
 import { widgetBackground, APP_REFRESH_MIN_INTERVAL_MS, WIDGET_ACTION_MAX_MS } from './WidgetBackground'
@@ -13,14 +13,6 @@ import { WidgetFrameError } from './WidgetFrameBuilder'
 import { HostWidgetActionDependencies, AppRefreshRequest, AppRefreshChain, WidgetEventChain, WidgetActionChain,
   HeadlessAppRefreshCompletion } from './host/WidgetChains'
 
-
-export interface WidgetTurnActor {
-  ready(): boolean
-  hasWidgetRefresh?(): boolean
-  runWidgetAction?(calls: AppActorTurnCall[], validate: () => void, checkDeadline?: () => void): Promise<WidgetActorResult>
-  runWidgetEffectResult?(calls: AppActorTurnCall[], validate: () => void, checkDeadline?: () => void): Promise<WidgetActorResult>
-  runSettleTurn?(afterRevision: number, deadlineMs: number, validate?: () => void): Promise<WidgetSettleResult>
-}
 
 export type WidgetContinuationKind = 'WIDGET_EFFECT' | 'WIDGET_SETTLE'
 
