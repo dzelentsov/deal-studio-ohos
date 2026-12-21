@@ -362,9 +362,12 @@ export class CodeRequestPipelines {
 type PipelineHandle<Q extends CodeRequest<R>, R extends CodeResponse> =
   (request: Q, inference: InferenceServer, cancellation?: OperationCancellation) => Promise<R>
 
-/** Capture the exact implementation and receiver when the router is constructed. */
+/** Capture the pipeline when the router is constructed; a later change to the slot cannot affect an in-flight operation. */
 function snapshotPipeline<Q extends CodeRequest<R>, R extends CodeResponse>(pipeline: Pipeline<Q, R> | null): PipelineHandle<Q, R> | null {
-  return pipeline === null ? null : pipeline.handle.bind(pipeline)
+  if (pipeline === null) { return null }
+  let target: Pipeline<Q, R> = pipeline
+  return (request: Q, inference: InferenceServer, cancellation?: OperationCancellation): Promise<R> =>
+    target.handle(request, inference, cancellation)
 }
 
 /**

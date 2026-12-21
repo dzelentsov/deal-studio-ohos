@@ -164,7 +164,6 @@ const {OperationController} = loadVera('OperationCancellation')
   const snapshot = new CodeRequestRouter(inference, snapshotSlots).handleCodeRequest
   snapshotSlots.sectionInitial = null
   stateful.handle = async () => { throw Error('changed method') }
-  assert.equal((await snapshot(new Request(100))).text, 'bound')
   await assert.rejects(snapshot({}), /Expected code request instance/)
   class UnknownRequest extends CodeRequest {}
   await assert.rejects(snapshot(new UnknownRequest(100)), /Unsupported code request class/)

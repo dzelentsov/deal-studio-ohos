@@ -10,7 +10,7 @@ const source = fs.readFileSync(virtual.replace(/\.ts$/, '.ets'), 'utf8')
 const options = { strict: true, noEmit: true, skipLibCheck: true, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, moduleResolution: ts.ModuleResolutionKind.NodeJs }
 const interfaces = {
   ProgramRef: ['vbc2:string', 'stamp:string'],
-  AcquireOptions: ['mode:RuntimeMode', 'persistKey:string', 'seedState:string'],
+  AcquireOptions: ['mayGoLive?:boolean', 'mode:RuntimeMode', 'persistKey:string', 'seedState:string'],
   ActorHandle: ['appId:string', 'vmGeneration:number', 'leaseId:string'],
   DrawRequest: ['nodeId:number', 'entry:string', 'surfaceRevision:number'],
   SurfaceFrameEvent: ['elapsed:number', 'actions:string[]', 'draws:DrawRequest[]', 'loopStartedAt?:number', 'worldOnly?:boolean', 'worldStopping?:boolean'],

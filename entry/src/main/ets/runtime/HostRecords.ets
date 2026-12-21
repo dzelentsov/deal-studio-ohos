@@ -1,45 +1,10 @@
-import type { AppActorCallbacks, AppActorCheckpoint } from './AppActor'
+import type { AppActorCallbacks } from './AppActor'
 import type { ProjectStateRecoveryOwner } from '../vera/ProjectStateMigration'
 import type { AcquireOptions, ActorHandle, AppSubscriber, DrawRequest, InputEvent,
-  ProgramRef, SurfaceFrameEvent, TickEvent } from './shared/Messages'
-import type { RuntimeValue } from '../vera/VeraInterpreter'
-import type { VeraUiNode } from '../vera/VeraUi'
-import type { GfxOp } from '../vera/VeraGfx'
-import type { WorldSpec } from '../vera/VeraScene'
-import type { StateSnapshot } from './shared/StatePort'
+  ProgramRef, SurfaceFrameEvent, TickEvent, UiFrame } from './shared/Messages'
 import type { WidgetEventChain } from './host/WidgetChains'
-import type { WidgetTurnActor } from './HostWidgetEvents'
+import type { HostActor } from './shared/HostActor'
 import type { HostPublicationFence } from './HostPublication'
-
-export interface HostActor extends WidgetTurnActor {
-  initialize(program: ProgramRef, options: AcquireOptions, refresh?: boolean, validate?: () => void): void | Promise<void>
-  promote(options: AcquireOptions): void | Promise<void>
-  reconcileState(): void | Promise<void>
-  resume(refresh?: boolean): boolean | void | Promise<boolean | void>
-  snapshot(): string | Promise<string>
-  committedState?(): StateSnapshot | null
-  notifyStateSnapshot(): void | Promise<void>
-  runWidgetRefresh(): boolean | void | Promise<boolean | void>
-  saveNow(): boolean | Promise<boolean>
-  dispatch(action: string, payload: RuntimeValue, persist?: boolean, kind?: string,
-    skipIfSame?: boolean): void | Promise<void>
-  frameHandlers(actions: string[], elapsed: number): void | Promise<void>
-  move(action: string, payload: RuntimeValue): void | Promise<void>
-  view(): VeraUiNode | null | Promise<VeraUiNode | null>
-  draw(entry: string): GfxOp[] | Promise<GfxOp[]>
-  buildScene(entry: string): WorldSpec | Promise<WorldSpec>
-  checkpointBackground?(now: number): AppActorCheckpoint | Promise<AppActorCheckpoint>
-  surfaceSave(now: number, editsPending: boolean): string | Promise<string>
-  worldSave(now: number, editsPending: boolean, stopping: boolean): string | Promise<string>
-  viewDue(now: number): boolean
-  worldDirty(): boolean
-  beginSurfaceLoop(now: number): void
-  clearEffects(): void
-  cancel(): void
-  quiesce?(): void | Promise<void>
-  closureConfirmed?(): boolean
-  dispose(): void | Promise<void>
-}
 
 export type HostActorFactory = (callbacks: AppActorCallbacks, traceOwner: Object) => HostActor
 
@@ -120,6 +85,7 @@ export class ActorRecord {
   inputSeq: number = 0
   appliedSeq: number = 0
   frameSeq: number = 0
+  lastFrame: UiFrame | null = null
   snapshotSeq: number = 0
   effectSeq: number = 0
   segment: number = 0

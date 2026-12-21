@@ -12,27 +12,13 @@ import { StateManager, StateManagerOptions } from './StateManager'
 import { canonicalPayload, statePayloadBytes, validateEncodedState } from './StateFormat'
 import { ProgramRef, AcquireOptions, RuntimeMode } from './shared/Messages'
 import { StageTrace, StateLifecycleDiag } from './trace/StageTrace'
-import type { HostActor } from './HostRecords'
+import type { HostActor, WidgetActorResult, AppActorTurnCall, WidgetSettleResult } from './shared/HostActor'
 import type { StatePort, StateTransaction, StateAcceptanceResult, ReloadResult, StateStorageFactory,
   StateStoragePort, StateDiagnostic, StateSnapshot } from './shared/StatePort'
 import type { CommitResult } from './StateIo'
 import { CommitPolicy, StateTurnSource } from './CommitPolicy'
 import { SOURCE_TARGET } from '../vera/VeraEffectTargets'
 import { WidgetSettle, WidgetSettleRun, discoverWidgetClockDrivers } from './WidgetSettle'
-
-export interface WidgetActorResult {
-  readonly revision: number
-  readonly effects: number
-  readonly settlePending: boolean
-}
-
-export interface WidgetSettleResult {
-  readonly revision: number
-  readonly outcome: 'rested' | 'left' | 'skipped' | 'none'
-  readonly steps: number
-  readonly work: number
-  readonly durationMs: number
-}
 
 interface WidgetSettleHolder {
   run: WidgetSettleRun | null
@@ -53,14 +39,6 @@ export type AppActorTurnPhase = 'READY' | 'EXECUTING' | 'COMMIT_PENDING' | 'PUBL
 interface AppActorTurnOwner {
   readonly epoch: number
   readonly generation: number
-}
-
-export interface AppActorTurnCall {
-  readonly entry: string
-  readonly args: RuntimeValue[]
-  readonly useState: boolean
-  readonly value?: RuntimeValue
-  readonly prepare?: (value: RuntimeValue) => RuntimeValue
 }
 
 export interface AppActorTurnVersion {

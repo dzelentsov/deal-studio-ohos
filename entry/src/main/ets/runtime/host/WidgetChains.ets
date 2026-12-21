@@ -1,6 +1,6 @@
 import type { LiveFrame } from '../../widget/CardModel'
 import type { WidgetAction, WidgetSourceDeliveryResult } from '../../widget/WidgetAction'
-import type { WidgetSettleResult } from '../AppActor'
+import type { WidgetSettleResult } from '../shared/HostActor'
 import type { RevisionedEffectRequest } from '../shared/Messages'
 import type { WidgetBackgroundGrant } from '../WidgetBackground'
 import type { SourceCardHold, WidgetActionTarget } from '../../vera/FormUpdater'

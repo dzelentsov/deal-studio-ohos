@@ -3,6 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const ts = require(process.env.VERA_TYPESCRIPT_PATH || 'typescript')
+const { createHost } = require('./host-under-test')
 const root = path.resolve(process.env.VERA_SOURCE_ROOT || path.join(__dirname, '../../entry/src/main/ets'))
 const cache = new Map()
 const worker = require('./state-io-check').createWorkerFixture('/effects-fixture/vera')
@@ -236,7 +237,7 @@ function input(handle, action, value = 0, kind = 'HANDLER') {
 }
 function harness(options = {}) {
   const { AppActor } = runtime('AppActor')
-  const host = new InProcessHost(() => now, (callbacks, owner) => {
+  const host = createHost(InProcessHost, () => now, (callbacks, owner) => {
     const { ProjectStoreStateServices } = runtime('ProjectStoreStateServices')
     const actor = new AppActor(callbacks, owner, new ProjectStoreStateServices())
     return new Proxy(actor, { get(target, key) {
@@ -1650,7 +1651,6 @@ const hostBaseline = {
   'entry/src/main/ets/components/VeraPreview.ets:<module>': ["import { VeraUiNode, formatVeraNumber, formatVeraClock, formatVeraDate, unitAfter, keepUnits } from '../vera/VeraUi';"],
   'entry/src/main/ets/runtime/AppActor.ets:<module>': [
     "import { UiHostEnvironment, HostEffect, VeraUiNode, decodeVeraUi } from '../vera/VeraUi';",
-    'export interface WidgetActorResult { readonly revision: number; readonly effects: number; readonly settlePending: boolean; }',
     'export interface AppActorTurnEffects extends AppActorTurnVersion { readonly effects: HostEffect[]; }',
     'export interface AppActorTurnCallbacks { snapshot: (snapshot: AppActorTurnSnapshot) => void; effects: (delivery: AppActorTurnEffects) => void; render: (version: AppActorTurnVersion, pure: (call: AppActorTurnCall) => RuntimeValue) => void | Promise<void>; error: (error: AppActorTurnError) => void; durable?: () => void; saved?: (version: AppActorTurnVersion) => void; resumed?: (changed: boolean) => void; }',
     'export interface AppActorCallbacks { render: (paint: boolean, reveal: boolean, version?: AppActorTurnVersion) => void | Promise<void>; snapshot: (encoded: string, version?: AppActorTurnVersion) => void; saved: (projectId: string) => void; effects: (effects: HostEffect[], version?: AppActorTurnVersion) => void; error: (kind: string, message: string) => void; version?: (version: AppActorTurnVersion) => void; durable?: () => void; identity?: () => string; generation?: () => number; recoveryOwner?: (owner: ProjectStateRecoveryOwner | null) => void; }'
@@ -1700,7 +1700,7 @@ const hostBaseline = {
   'entry/src/main/ets/runtime/AppActor.ets:AppActor.dispose': ['this.host = null;'],
   'entry/src/main/ets/runtime/AppActor.ets:AppActor.pure': ['this.host!.effectsAllowed = false;'],
   'entry/src/main/ets/runtime/HostPublication.ets:<module>': ["import type { VeraUiNode } from '../vera/VeraUi';"],
-  'entry/src/main/ets/runtime/HostRecords.ets:<module>': ["import type { VeraUiNode } from '../vera/VeraUi';"],
+  'entry/src/main/ets/runtime/shared/FrameBuilder.ets:<module>': ["import type { VeraUiNode } from '../../vera/VeraUi';"],
   'entry/src/main/ets/runtime/InProcessHost.ets:<module>': ["import { HostEffect } from '../vera/VeraUi';"],
   'entry/src/main/ets/runtime/WidgetFrameBuilder.ets:<module>': ["import { UiHostEnvironment, VeraUiNode, decodeVeraUi, formatVeraNumber } from '../vera/VeraUi';"],
   'entry/src/main/ets/runtime/WidgetFrameBuilder.ets:WidgetFrameHost': [

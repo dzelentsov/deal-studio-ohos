@@ -1,4 +1,4 @@
-import type { AppActorTurnCall } from './AppActor'
+import type { AppActorTurnCall } from './shared/HostActor'
 import type { StateSnapshot } from './shared/StatePort'
 import { LiveFrame, WidgetSourceVersion, TOUCH_ACTION } from '../widget/CardModel'
 import { WidgetAction, WidgetActionParams } from '../widget/WidgetAction'

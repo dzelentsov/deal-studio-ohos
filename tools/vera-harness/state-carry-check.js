@@ -802,6 +802,7 @@ function externalGraphChecks() {
     const ioFile = 'runtime/StateIo.ets', poolFile = 'runtime/StateIoTaskPool.ets'
     const cleanupFile = 'runtime/StateCleanupTaskPool.ets', managerFile = 'runtime/StateManager.ets'
     const readerFile = 'runtime/WidgetStateReader.ets'
+    const directFile = 'runtime/worker/StateIoDirect.ets'
     const formFile = 'vera/LiveFormService.ets', storeFile = 'vera/ProjectStore.ets'
     const protectedNodes = [
       ...declarations(ioFile, ['StateIo', 'runStateIoTask', 'runStateCleanupTask']),
@@ -1321,7 +1322,7 @@ function externalGraphChecks() {
       create(): StateStoragePort { return this.services.createStateStorage() }
     }`)
     const allowedImports = {
-      StateIo: [formFile, readerFile], runStateIoTask: [poolFile], runStateCleanupTask: [cleanupFile],
+      StateIo: [formFile, readerFile, directFile], runStateIoTask: [poolFile], runStateCleanupTask: [cleanupFile],
       StateIoTaskPool: [storeFile], StateCleanupTaskPool: [storeFile],
       StateStoragePort: [managerFile, storeFile, 'runtime/AppActor.ets', 'runtime/ProjectStoreStateServices.ets',
         'runtime/shared/StateServices.ets'],
@@ -1772,7 +1773,7 @@ function externalGraphChecks() {
             let allowed = false
             if (kind === 'StateIo') allowed = construction && ((file === formFile && owner === 'FormCommittedStateIo.constructor') ||
               (file === ioFile && ['runStateIoTask', 'runStateCleanupTask'].includes(owner)) ||
-              (file === readerFile && owner === 'widgetStateReadTask'))
+              (file === readerFile && owner === 'widgetStateReadTask') || file === directFile)
             if (kind === 'runStateIoTask') allowed = call && file === poolFile && owner === 'stateIoTask'
             if (kind === 'runStateCleanupTask') allowed = call && file === cleanupFile && owner === 'stateCleanupTask'
             if (kind === 'stateIoTask' || kind === 'stateCleanupTask' || kind === 'widgetStateReadTask') {
@@ -1810,7 +1811,8 @@ function externalGraphChecks() {
             const invoked = access && ts.isCallExpression(parent.parent) && parent.parent.expression === parent
             const member = access ? parent.name.text : ''
             let allowed = file === managerFile && className === 'StateManager'
-            if (kind === 'StateIo') allowed = (file === ioFile && ['runStateIoTask', 'runStateCleanupTask'].includes(owner) &&
+            if (kind === 'StateIo') allowed = file === directFile ||
+              (file === ioFile && ['runStateIoTask', 'runStateCleanupTask'].includes(owner) &&
               (ts.isNewExpression(node) || (invoked && node.getText() === 'io'))) ||
               (file === formFile && className === 'FormCommittedStateIo') ||
               (file === readerFile && owner === 'widgetStateReadTask' &&
@@ -2001,7 +2003,7 @@ function externalGraphChecks() {
   console.log('sole-writer acceptance: ' + soleWriterRejections + ' independent in-memory rejection probes; bounded AST review, not whole-program proof')
   const reviewedImports = [
     ['runtime/AppActor.ets', "import { VirtualMachine, deserializeVbc2, RuntimeValue, VeraNumberValue, NULL_VALUE, encodeRuntimeValue, decodeRuntimeValue } from '../vera/VeraInterpreter'"],
-    ['runtime/HostRecords.ets', "import type { RuntimeValue } from '../vera/VeraInterpreter'"],
+    ['runtime/shared/HostActor.ets', "import type { RuntimeValue } from '../../vera/VeraInterpreter'"],
     ['runtime/HostWidgetEvents.ets', "import { VeraStringValue } from '../vera/VeraInterpreter'"],
     ['runtime/InProcessHost.ets', "import { RuntimeValue, VeraNumberValue, VeraStringValue, VeraBooleanValue } from '../vera/VeraInterpreter'"],
     ['runtime/shared/StatePort.ets', "import type { RuntimeValue } from '../../vera/VeraInterpreter'"],
@@ -2038,10 +2040,6 @@ function externalGraphChecks() {
   let reviewedFile, reviewedOwner
   for (const line of String.raw`
 runtime/AppActor.ets
-@AppActorTurnCall
-["root","readonly args: RuntimeValue[];"]
-["root","readonly value?: RuntimeValue;"]
-["signature","constructor ( value: RuntimeValue ) RuntimeValue"]
 @AppActorTurnCallbacks
 ["signature","constructor ( call: AppActorTurnCall ) RuntimeValue"]
 @AppActorTurnCoordinator.runTurn
@@ -2151,7 +2149,11 @@ runtime/AppActor.ets
 @AppActor.move
 ["signature","move ( action: string payload: RuntimeValue ) Promise<void>"]
 ["[payload]",[]]
-runtime/HostRecords.ets
+runtime/shared/HostActor.ets
+@AppActorTurnCall
+["root","readonly args: RuntimeValue[];"]
+["root","readonly value?: RuntimeValue;"]
+["signature","constructor ( value: RuntimeValue ) RuntimeValue"]
 @HostActor
 ["signature","dispatch ( action: string payload: RuntimeValue persist?: boolean kind?: string skipIfSame?: boolean ) void | Promise<void>"]
 ["signature","move ( action: string payload: RuntimeValue ) void | Promise<void>"]
