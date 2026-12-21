@@ -266,7 +266,7 @@ function fixture(program = programs.basic, config = {}) {
   const createSubscriber = p.createSubscriber
   p.createSubscriber = function(...args) {
     const subscriber = createSubscriber.apply(this, args)
-    for (const name of ['onViewFrame', 'onError', 'onStateSnapshot', 'onStateSaved', 'onEffectRequest', 'onMailboxWritable', 'onActorHandle']) {
+    for (const name of ['onViewFrame', 'onError', 'onStateSnapshot', 'onStateSaved', 'onEffectRequest', 'onMailboxWritable', 'onActorHandle', 'onTickerDue']) {
       const callback = subscriber[name]
       subscriber[name] = (...values) => {
         events.push({ type: name, handle: p.handle, transitioning: p.transitioning, values })
@@ -286,7 +286,7 @@ function fixture(program = programs.basic, config = {}) {
     return accept.call(this, frame)
   }
   const calls = []
-  for (const name of ['acquire', 'replaceProgram', 'promote', 'release', 'postInput', 'postTick', 'requestDraw', 'requestSnapshot', 'requestView']) {
+  for (const name of ['acquire', 'replaceProgram', 'promote', 'release', 'postInput', 'postSurfaceFrame', 'completeTickerFlush', 'requestDraw', 'requestSnapshot', 'requestView']) {
     if (h[name].observed) continue
     const original = h[name]
     h[name] = function(...args) {
@@ -298,7 +298,7 @@ function fixture(program = programs.basic, config = {}) {
     }
     h[name].observed = true
   }
-  return { p, h, events, frames, snapshots, calls, mount: async () => {
+  return { p, h, events, frames, snapshots, calls, actor: () => h.registry.get(p.handle.appId).actor, mount: async () => {
     p.aboutToAppear()
     await finish(p.operations)
     assert.equal(p.error, '')
@@ -1145,7 +1145,8 @@ for (const retained of [false, true]) test('committed state recovery before acqu
   assert.equal(text(f.p), '42')
   assert.equal(adapterCalls.length, 1)
   assert.deepEqual((await f.state()).order, ['answer'])
-  const ticker = f.p.timers.get('clock')
+  const actor = f.actor()
+  const ticker = actor.env.timers.get('ticker:clock')
   const surface = f.p.surfaceTimer
   assert(timers.has(ticker))
   assert(timers.has(surface))
@@ -1160,7 +1161,7 @@ for (const retained of [false, true]) test('committed state recovery before acqu
   timers.get(ticker).callback()
   await pump()
   assert.equal((await f.state()).n, 44)
-  assert.equal(f.p.timers.get('clock'), ticker)
+  assert.equal(actor.env.timers.get('ticker:clock'), ticker)
   assert.equal(f.p.surfaceTimer, surface)
   assert(timers.has(ticker))
   assert(timers.has(surface))
@@ -1275,7 +1276,8 @@ test('same-key replacement recovery rebinds lower versions and fences old incarn
   assert.equal(text(f.p), '43')
   assert.equal(f.p.inFlight, null)
   assert.equal(f.p.fieldActions.length, 0)
-  const ticker = f.p.timers.get('clock')
+  const actor = f.actor()
+  const ticker = actor.env.timers.get('ticker:clock')
   const surface = f.p.surfaceTimer
   assert(timers.has(ticker))
   assert(timers.has(surface))
@@ -1284,7 +1286,7 @@ test('same-key replacement recovery rebinds lower versions and fences old incarn
   await pump()
   assert.equal(text(f.p), '44')
   assert.equal(f.p.inFlight, null)
-  assert.equal(f.p.timers.get('clock'), ticker)
+  assert.equal(actor.env.timers.get('ticker:clock'), ticker)
   assert.equal(f.p.surfaceTimer, surface)
   assert.equal(adapterCalls.length, adapters + 1)
 })
@@ -1387,7 +1389,7 @@ for (const reuse of [false, true]) test('paused old VIEW cannot seed replacement
   assert.equal(f.p.fieldActions.length, 0)
   assert.equal(f.p.error, '')
   assert.equal(f.p.flushFailure, null)
-  assert(timers.has(f.p.timers.get('clock')))
+  assert(timers.has(f.actor().env.timers.get('ticker:clock')))
   assert(timers.has(f.p.surfaceTimer))
 })
 
@@ -1513,7 +1515,8 @@ test('only the recovery success pair bypasses error bookkeeping and leaves admit
   const program = compile({ ticker: 1000, surface: true, animated: true })
   const f = fixture(program)
   await f.mount()
-  const ticker = f.p.timers.get('clock')
+  const actor = f.actor()
+  const ticker = actor.env.timers.get('ticker:clock')
   const surface = f.p.surfaceTimer
   const resume = pause(f.h)
   try {
@@ -1528,7 +1531,7 @@ test('only the recovery success pair bypasses error bookkeeping and leaves admit
       assert.equal(f.p.flushFailure, null)
       assert.deepEqual([...f.p.observedErrors], observed)
       assert.equal(f.p.inFlight, input)
-      assert.equal(f.p.timers.get('clock'), ticker)
+      assert.equal(actor.env.timers.get('ticker:clock'), ticker)
       assert.equal(f.p.surfaceTimer, surface)
       assert(timers.has(ticker))
       assert(timers.has(surface))
@@ -1557,23 +1560,26 @@ test('only the recovery success pair bypasses error bookkeeping and leaves admit
     ['handler', 'fixture trap'], ['state', 'STATE_RECOVERY extra'], ['state ', 'STATE_RECOVERY']]) {
     const g = fixture(program)
     await g.mount()
-    const ticker = g.p.timers.get('clock')
+    const actor = g.actor()
+    const ticker = actor.env.timers.get('ticker:clock')
     const surface = g.p.surfaceTimer
+    assert(timers.has(ticker))
     g.p.subscriber.onError(kind, message, 123)
     assert.equal(g.p.error, message)
     assert.equal(g.p.flushFailure.message, message)
     assert(g.p.observedErrors.has(123))
-    assert.equal(g.p.timers.size, 0)
     assert.equal(g.p.surfaceTimer, -1)
-    assert(!timers.has(ticker))
     assert(!timers.has(surface))
+    assert.equal(actor.env.timers.get('ticker:clock'), ticker)
+    assert(timers.has(ticker))
   }
 })
 
 test('view trap preserves active UI timers, saved state and field-action completion', async () => {
   const f = fixture(compile({ ticker: 1000, surface: true, animated: true, viewTrapAfter: true }), { persistKey: 'view-trap/version' })
   await f.mount()
-  const ticker = f.p.timers.get('clock')
+  const actor = f.actor()
+  const ticker = actor.env.timers.get('ticker:clock')
   const surface = f.p.surfaceTimer
   const root = f.p.liveRoot
   const frames = f.frames.length
@@ -1584,7 +1590,7 @@ test('view trap preserves active UI timers, saved state and field-action complet
   assert(f.events.some(event => event.type === 'onError' && event.values[0] === 'view' && typeof event.values[2] === 'number'))
   assert.equal(f.p.liveRoot, root)
   assert.equal(f.frames.length, frames)
-  assert.equal(f.p.timers.get('clock'), ticker)
+  assert.equal(actor.env.timers.get('ticker:clock'), ticker)
   assert.equal(f.p.surfaceTimer, surface)
   assert(timers.has(ticker))
   assert(timers.has(surface))
@@ -1612,10 +1618,11 @@ test('view trap preserves active UI timers, saved state and field-action complet
   assert.equal(f.p.surfaceTimer, restarted, 'successful VIEW must not stop/restart the running loop')
   assert(timers.has(restarted))
   f.p.subscriber.onError('draw', 'fixture draw trap')
-  assert.equal(f.p.timers.size, 0)
   assert.equal(f.p.surfaceTimer, -1)
-  assert(!timers.has(ticker))
   assert(!timers.has(surface))
+  assert(!timers.has(restarted))
+  assert.equal(actor.env.timers.get('ticker:clock'), ticker)
+  assert(timers.has(ticker))
 })
 
 test('refresh VIEW trap before acquire settlement preserves effects, capture and later recovery', async () => {
@@ -1738,6 +1745,9 @@ for (const fail of [false, true]) test('teardown flushes final composition and r
   controller.text = '你好'
   const visibleRoot = f.p.liveRoot
   const handle = f.p.handle
+  const actor = f.actor()
+  const ticker = actor.env.timers.get('ticker:clock')
+  assert(timers.has(ticker))
   const initial = await f.state()
   const file = [...disk.keys()].find(file => file.endsWith('/teardown/version.state.json'))
   assert(file)
@@ -1752,7 +1762,9 @@ for (const fail of [false, true]) test('teardown flushes final composition and r
   assert.equal(f.h.leases.size, 0)
   assert.equal(f.p.liveRoot, null)
   assert.equal(f.p.fieldEdits.size, 0)
-  assert.equal(f.p.timers.size, 0)
+  assert.equal(actor.env.timers.size, 0)
+  assert.equal(actor.tickers.running.size, 0)
+  assert(!timers.has(ticker))
   const edit = f.calls.find(call => call.name === 'postInput' && call.args[1].kind === 'FIELD')
   assert.equal(edit.args[1].payload.str, '你好')
   const release = f.calls.find(call => call.name === 'release')
@@ -1792,7 +1804,9 @@ for (const surface of [false, true]) test('snapshot waiting on composition drain
   controller.getText = () => { nativeReads++; return controller.text }
   controller.text = '最终文本'
   const visibleRoot = f.p.liveRoot
-  const staleTimer = surface ? timers.get(f.p.timers.get('clock')).callback : null
+  const actor = record.actor
+  const ticker = actor.env.timers.get('ticker:clock')
+  const staleTimer = surface ? timers.get(ticker).callback : null
   let unblock
   f.p.operations = f.p.operations.then(() => new Promise(resolve => { unblock = resolve }))
   const before = f.calls.length
@@ -1836,6 +1850,9 @@ for (const surface of [false, true]) test('snapshot waiting on composition drain
   assert.equal(f.p.fieldEdits.size, 0)
   assert.equal(f.p.inFlight, null)
   assert.equal(f.h.leases.size, 0)
+  assert.equal(actor.env.timers.size, 0)
+  assert.equal(actor.tickers.running.size, 0)
+  if (surface) assert(!timers.has(ticker))
   const releases = f.calls.slice(before).filter(call => call.name === 'release')
   assert.equal(releases.length, 1)
   assert.equal(releases[0].args[0], handle)
@@ -1860,7 +1877,13 @@ for (const surface of [false, true]) test('snapshot waiting on composition drain
   stale.onEffectRequest({})
   f.p.changeField(node, generation, 'late composition', false)
   f.p.finishField(node, generation, 'late native text')
-  if (staleTimer) staleTimer()
+  if (staleTimer) {
+    const drainTimer = f.h.drainTimer
+    const mailbox = record.mailbox.length
+    staleTimer()
+    assert.equal(record.mailbox.length, mailbox, 'stale ticker must not enqueue a firing')
+    assert.equal(f.h.drainTimer, drainTimer, 'stale ticker must not schedule a drain')
+  }
   await finish(assert.rejects(stale.flushPendingInputFor(handle.appId), /activation changed/))
   await finish(assert.rejects(f.p.controller.flushAndSnapshot(), /not attached/))
   await pump()
@@ -1981,27 +2004,58 @@ test('frame generation/sequence identity and opaque handles survive replacement'
 for (const slow of [true, false]) test((slow ? 'slow' : 'fast') + ' ticker ' + (slow ? 'flushes pending fields before VM input' : 'preserves pending field debounce'), async () => {
   const f = fixture(slow ? programs.slow : programs.fast)
   await f.mount()
-  const timerId = f.p.timers.get('clock')
+  const actor = f.actor()
+  const timerId = actor.env.timers.get('ticker:clock')
+  const running = actor.tickers.running.get('clock')
+  const last = running.lastFire
+  const record = f.h.registry.get(f.p.handle.appId)
+  now += slow ? 1000 : 100
   const node = draft(f.p, 'ticker draft')
   const debounce = f.p.fieldEdits.get(node).timer
-  const last = f.p.timerLastFire.get('clock')
-  now += slow ? 1000 : 100
+  assert(timers.get(debounce).at > now, 'debounce must not be due when the ticker fires')
+  const drainTimer = f.h.drainTimer
   timers.get(timerId).callback()
-  await microtasks()
+  assert.deepEqual(record.mailbox.map(entry => entry.kind), slow ? ['TICK_FIRING'] : [])
+  if (slow) assert.equal(timers.get(f.h.drainTimer)?.delay, 0, 'ticker delivery must be deferred')
+  else assert.equal(f.h.drainTimer, drainTimer, 'pending edits block hot admission')
+  assert.equal(running.lastFire, last)
+  await pump()
   if (slow) {
-    assert.deepEqual((await f.state()).order, ['field', 'tick'])
-    assert.deepEqual((await f.state()).seen, ['ticker draft'])
+    const state = await f.state()
+    assert.deepEqual(state.order, ['field', 'tick'])
+    assert.deepEqual(state.seen, ['ticker draft'])
     assert.equal(f.p.fieldEdits.size, 0)
+    assert(!timers.has(debounce))
+    assert.equal(running.lastFire, now)
+    const due = f.events.filter(event => event.type === 'onTickerDue')
+    assert.equal(due.length, 1)
+    const [{ tickRequestId, tickerId, elapsed }] = due[0].values
+    assert.equal(tickerId, 'clock')
+    assert.equal(elapsed, 1000)
+    const admissions = f.calls.filter(call => ['postInput', 'completeTickerFlush'].includes(call.name))
+    assert.deepEqual(admissions.map(call => call.name), ['postInput', 'completeTickerFlush'])
+    assert.deepEqual(admissions[1].args, [f.p.handle, tickRequestId])
+    assert.equal(admissions[1].result.status, 'ACCEPTED')
+    assert(admissions[0].result.inputSeq < admissions[1].result.inputSeq)
   } else {
     assert.equal(f.p.fieldEdits.get(node).timer, debounce)
     assert(timers.has(debounce))
-    assert.equal(f.p.timerLastFire.get('clock'), last)
+    assert.equal(running.lastFire, last)
     assert.deepEqual((await f.state()).order, [])
-    now += 300
+    now = timers.get(debounce).at
     await pump()
     assert.deepEqual((await f.state()).order, ['field'])
+    timers.get(timerId).callback()
+    assert.deepEqual(record.mailbox.map(entry => entry.kind), ['HOT_TICK'])
+    await pump()
+    const state = await f.state()
+    assert.deepEqual(state.order, ['field', 'tick'])
+    assert.deepEqual(state.seen, ['ticker draft'])
+    assert.equal(running.lastFire, now)
+    assert(!f.events.some(event => event.type === 'onTickerDue'))
+    assert(!f.calls.some(call => call.name === 'completeTickerFlush'))
   }
-  assert.equal(f.p.timers.get('clock'), timerId)
+  assert.equal(actor.env.timers.get('ticker:clock'), timerId)
 })
 
 test('animated surface start and destination restart respect loop and commit-policy save deadlines', async () => {
@@ -2013,14 +2067,18 @@ test('animated surface start and destination restart respect loop and commit-pol
   const saves = () => f.events.filter(event => event.type === 'onStateSaved').length
   const record = f.h.registry.get(f.p.handle.appId)
   const manager = record.actor.manager
+  const latestFrame = () => f.calls.filter(call => call.name === 'postSurfaceFrame').at(-1).args[1]
   const before = saves()
   f.p.surfaceFrame()
   await pump()
+  assert.equal(latestFrame().elapsed, 16)
   assert.equal(f.p.surfaceLoopStartedAt, undefined)
   assert.equal(saves(), before)
   now = started + 4999
   f.p.surfaceFrame()
   await pump()
+  assert.equal(latestFrame().elapsed, 100)
+  assert.notEqual(latestFrame().resumeFrame, true)
   assert.equal(saves(), before)
   now++
   f.p.surfaceFrame()
@@ -2033,11 +2091,13 @@ test('animated surface start and destination restart respect loop and commit-pol
   f.p.destinationHidden = false
   f.p.onDestinationHidden()
   const restarted = now
-  assert.equal(f.p.lastFrameAt, 0)
+  assert.equal(f.p.lastSurfaceSampleAt, undefined)
   assert.equal(f.p.surfaceLoopStartedAt, restarted)
   now += 2300
   f.p.surfaceFrame()
   await pump()
+  assert.equal(latestFrame().elapsed, 16)
+  assert.notEqual(latestFrame().resumeFrame, true)
   assert.equal(saves(), before + 1)
   now = restarted + 4999
   f.p.surfaceFrame()
@@ -2135,29 +2195,42 @@ for (const restart of [false, true]) test('backpressured preview coalescing pres
   const f = fixture(compile({ surface: true, animated: true }), { persistKey: 'surface-pressure/version' })
   await f.mount()
   let started = now
+  const latestFrame = () => f.calls.filter(call => call.name === 'postSurfaceFrame').at(-1)
   const resume = pause(f.h)
   fill(f.h, f.p)
   f.p.surfaceFrame()
   assert.equal(f.p.admissionBlocked, true)
+  assert.equal(latestFrame().result.status, 'BACKPRESSURE')
   assert.equal(f.p.posts.length, 1)
+  assert.equal(f.p.posts[0].surface.elapsed, 16)
   assert.equal(f.p.posts[0].surface.loopStartedAt, started)
   assert.equal(f.p.surfaceLoopStartedAt, undefined)
-  now += 1000
+  now += 30
   if (restart) {
     f.p.destinationHidden = true
     f.p.onDestinationHidden()
+    const hiddenSample = f.p.lastSurfaceSampleAt
+    f.p.surfaceFrame()
+    assert.equal(f.p.lastSurfaceSampleAt, hiddenSample)
     f.p.destinationHidden = false
     f.p.onDestinationHidden()
     started = now
   }
   f.p.surfaceFrame()
+  now += 30
+  f.p.surfaceFrame()
+  if (!restart) assert.equal(f.p.posts[0].surface.elapsed, 76)
   now += 1000
   f.p.surfaceFrame()
   assert.equal(f.p.posts.length, 1)
+  assert.equal(f.p.posts[0].surface.elapsed, 100)
   assert.equal(f.p.posts[0].surface.loopStartedAt, started)
+  assert.notEqual(f.p.posts[0].surface.resumeFrame, true)
   resume()
   await pump()
   assert.equal(f.p.posts.length, 0)
+  assert.equal(latestFrame().result.status, 'ACCEPTED')
+  assert.equal(latestFrame().args[1].elapsed, 100)
   const before = f.events.filter(event => event.type === 'onStateSaved').length
   now = started + 4999
   f.p.surfaceFrame()
@@ -2182,6 +2255,34 @@ for (const restart of [false, true]) test('backpressured preview coalescing pres
   assert.equal(manager.status().dirty, false)
 
   if (!restart) {
+    const timer = f.p.surfaceTimer
+    f.p.appForeground = false
+    f.p.onForegroundChanged()
+    now += 1500
+    const backgroundFrame = latestFrame()
+    f.p.surfaceFrame()
+    assert.equal(latestFrame(), backgroundFrame)
+    f.p.appForeground = true
+    f.p.onForegroundChanged()
+    assert.equal(f.p.surfaceTimer, timer)
+    const drain = pause(f.h)
+    try {
+      assert.equal(f.h.postSurfaceFrame(f.p.handle, { elapsed: 0, actions: [], draws: [] }).status, 'ACCEPTED')
+      f.p.surfaceFrame()
+      const resumed = latestFrame()
+      assert.equal(resumed.result.status, 'COALESCED')
+      assert.equal(resumed.args[1].elapsed, 1000)
+      assert.equal(resumed.args[1].resumeFrame, true)
+    } finally {
+      drain()
+    }
+    await pump()
+    now += 1500
+    f.p.surfaceFrame()
+    await pump()
+    assert.equal(latestFrame().args[1].elapsed, 100)
+    assert.notEqual(latestFrame().args[1].resumeFrame, true)
+
     const g = fixture(compile({ surfaceChange: 'reorder' }))
     await g.mount()
     const [first, second] = g.p.liveSurfaces
@@ -2274,7 +2375,8 @@ test('surface down and move flush fields without stopping ticker timers', async 
   await f.mount()
   const node = walk(f.p.liveRoot).find(item => item.kind === 'surface')
   f.p.surfaces.set(node, { width: 100, height: 100, ready: false, visible: true, touchedAt: 0 })
-  const ticker = f.p.timers.get('clock')
+  const actor = f.actor()
+  const ticker = actor.env.timers.get('ticker:clock')
   const touch = type => f.p.surfaceTouch(node, { type, changedTouches: [{ id: 1, x: 10, y: 20 }] })
   draft(f.p, 'before down')
   touch(platform.TouchType.Down)
@@ -2287,7 +2389,7 @@ test('surface down and move flush fields without stopping ticker timers', async 
   const state = await f.state()
   assert.deepEqual(state.order, ['field', 'down', 'field', 'move', 'up'])
   assert.deepEqual(state.seen, ['before down', 'before move', 'before move'])
-  assert.equal(f.p.timers.get('clock'), ticker)
+  assert.equal(actor.env.timers.get('ticker:clock'), ticker)
   assert(timers.has(ticker))
   assert.equal(f.p.surfaceInputs.size, 0)
   assert.equal(f.p.error, '')

@@ -13,11 +13,11 @@ const interfaces = {
   AcquireOptions: ['mayGoLive?:boolean', 'mode:RuntimeMode', 'persistKey:string', 'seedState:string'],
   ActorHandle: ['appId:string', 'vmGeneration:number', 'leaseId:string'],
   DrawRequest: ['nodeId:number', 'entry:string', 'surfaceRevision:number'],
-  SurfaceFrameEvent: ['elapsed:number', 'actions:string[]', 'draws:DrawRequest[]', 'loopStartedAt?:number', 'worldOnly?:boolean', 'worldStopping?:boolean'],
+  SurfaceFrameEvent: ['elapsed:number', 'actions:string[]', 'draws:DrawRequest[]', 'loopStartedAt?:number', 'resumeFrame?:boolean', 'worldOnly?:boolean', 'worldStopping?:boolean'],
   SceneEventPayload: ['kind:string', 'body:string', 'other:string', 'x:number', 'y:number', 'z:number', 'speed:number', 'bodies:string[]', 'values:number[]', 'dir?:number[]'],
   InputPayload: ['kind:string', 'num:number', 'str:string', 'bool:boolean', 'phase:string', 'id:number', 'x:number', 'y:number', 'scene?:SceneEventPayload'],
   InputEvent: ['appId:string', 'vmGeneration:number', 'kind:string', 'action:string', 'payload:InputPayload', 'persist:boolean', 'draws:DrawRequest[]', 'skipIfSame?:boolean'],
-  TickEvent: ['tickerId:string', 'action:string', 'elapsed:number'],
+  EditsState: ['uncommitted:boolean', 'pending:boolean'],
   SceneDraw: ['nodeId:number', 'spec:WorldSpec'],
   FrameEnvelope: ['appId:string', 'readonlyvmGeneration:number', 'frameSeq:number', 'appliedSeq:number', 'reveal:boolean', 'view:Object|null', 'gfx:Object[]', 'timing:number[]', 'scenes?:SceneDraw[]'],
   EffectRequest: ['appId:string', 'readonlyvmGeneration:number', 'effectId:number', 'kind:string', 'rawTarget:string', 'params:string[]', 'resultHandler:string', 'mode:string'],
@@ -25,7 +25,7 @@ const interfaces = {
   UiFrame: ['readonlyvmGeneration:number'],
   RevisionedEffectRequest: ['readonlyvmGeneration:number'],
   StateSnapshotEnvelope: ['readonlyappId:string', 'readonlyencoded:string'],
-  AppSubscriber: ['onViewFrame(frame:UiFrame):void', 'onError(kind:string,message:string,inputSeq?:number):void', 'onStateSnapshot(encoded:string,snapshot?:StateSnapshotEnvelope):void', 'onStateSaved(projectId:string):void', 'onEffectRequest(effect:RevisionedEffectRequest):void', "onActorHandle?(handle:ActorHandle,reason?:'REPLACE'|'PROMOTE'):void", 'flushPendingInputFor(appId:string):void|Promise<void>', 'onMailboxWritable():void'],
+  AppSubscriber: ['onViewFrame(frame:UiFrame):void', 'onError(kind:string,message:string,inputSeq?:number):void', 'onStateSnapshot(encoded:string,snapshot?:StateSnapshotEnvelope):void', 'onStateSaved(projectId:string):void', 'onEffectRequest(effect:RevisionedEffectRequest):void', "onActorHandle?(handle:ActorHandle,reason?:'REPLACE'|'PROMOTE'):void", 'flushPendingInputFor(appId:string):void|Promise<void>', 'onMailboxWritable():void', 'onTickerDue?(due:TickerDue):void'],
   AcceptedAdmission: ["status:'ACCEPTED'", 'inputSeq?:number'],
   CoalescedAdmission: ["status:'COALESCED'"],
   BackpressureAdmission: ["status:'BACKPRESSURE'"],
@@ -38,6 +38,7 @@ const heritage = {
 }
 const aliases = {
   RuntimeMode: ["'PREVIEW'", "'LIVE_EPHEMERAL'", "'LIVE_PERSISTENT'"],
+  PauseReason: ["'BACKGROUND'", "'PAGE_HIDDEN'"],
   HostOperationError: ["'LEASE_CONFLICT'", "'APP_ID_CONFLICT'", "'INVALID_HANDLE'", "'ACTOR_NOT_READY'", "'SUBSCRIBER_CONFLICT'"],
   AdmissionResult: ['AcceptedAdmission', 'CoalescedAdmission', 'BackpressureAdmission', 'RejectedAdmission']
 }
@@ -78,6 +79,7 @@ const handle: M.ActorHandle = { appId: 'app', vmGeneration: 1, leaseId: 'opaque'
 const draw: M.DrawRequest = { nodeId: 7, entry: 'draw', surfaceRevision: 3 }
 const surface: M.SurfaceFrameEvent = { elapsed: 16, actions: ['animate'], draws: [draw] }
 const startedSurface: M.SurfaceFrameEvent = { ...surface, loopStartedAt: 1000 }
+const resumedSurface: M.SurfaceFrameEvent = { ...surface, elapsed: 1000, resumeFrame: true }
 const numeric: M.InputPayload = { kind: 'NUMBER', num: 42, str: '', bool: false, phase: '', id: 0, x: 0, y: 0 }
 const back: M.InputPayload = { ...numeric, num: 0 }
 const bool: M.InputPayload = { ...numeric, kind: 'BOOLEAN', bool: true }
@@ -85,7 +87,8 @@ const string: M.InputPayload = { ...numeric, kind: 'STRING', str: 'hello' }
 const pointer: M.InputPayload = { ...numeric, kind: 'POINTER', phase: 'down', id: 2, x: 12.5, y: 24 }
 const payloads: M.InputPayload[] = [numeric, back, bool, string, pointer, { ...numeric, kind: 'NONE' }]
 const input: M.InputEvent = { appId: 'app', vmGeneration: 1, kind: 'BACK', action: 'back', payload: back, persist: false, draws: [] }
-const tick: M.TickEvent = { tickerId: 'clock', action: 'advance', elapsed: 16 }
+const edits: M.EditsState = { uncommitted: false, pending: true }
+const pauseReasons: M.PauseReason[] = ['BACKGROUND', 'PAGE_HIDDEN']
 const frame: M.FrameEnvelope = { appId: 'app', vmGeneration: 1, frameSeq: 2, appliedSeq: 1, reveal: true, view: null, gfx: [], timing: [1, 2, 3] }
 const weakFrame: M.FrameEnvelope = { ...frame, view: { arbitrary: true }, gfx: [{ deliberatelyUntyped: true }] }
 const sceneEvent: M.SceneEventPayload = { kind: 'hit', body: 'a', other: 'b', x: 1, y: 2, z: 3, speed: 4, bodies: ['a'], values: [6] }
@@ -129,9 +132,10 @@ test('exact exported plain boundary inventories', () => {
   const syntax = ts.createSourceFile(virtual, source, ts.ScriptTarget.Latest, true)
   assert(!/@ts-(ignore|expect-error|nocheck)/.test(source), 'Suppressed diagnostics')
   const imports = syntax.statements.filter(ts.isImportDeclaration)
-  assert.equal(imports.length, 1)
-  assert.equal(imports[0].moduleSpecifier.text, '../../vera/VeraScene')
-  assert.equal(compact(imports[0].importClause), '{WorldSpec}')
+  assert.deepEqual(imports.map(node => [node.moduleSpecifier.text, compact(node.importClause)]), [
+    ['../../vera/VeraScene', '{WorldSpec}'],
+    ['./ActorPorts', 'type{TickerDue}']
+  ])
   const declarations = syntax.statements.filter(node => !ts.isImportDeclaration(node))
   assert.deepEqual(declarations.map(s => s.name && s.name.text).sort(), [...Object.keys(interfaces), ...Object.keys(aliases)].sort())
   for (const node of declarations) {
@@ -149,7 +153,10 @@ test('exact exported plain boundary inventories', () => {
     }
   }
 })
-check('representative scalar payloads, separate tick, weak Object frames and both flush implementations', '')
+check('representative scalar payloads, surface frames, edit state, pause reasons, weak Object frames and both flush implementations', `
+const resumeFlag: boolean | undefined = resumedSurface.resumeFrame
+const rejectsStringResume: 'true' extends M.SurfaceFrameEvent['resumeFrame'] ? never : true = true
+`)
 check('subscriber call and return contracts', `
 subscriber.onViewFrame(revisionedFrame); subscriber.onError('trap', 'message'); subscriber.onError('trap', 'message', 4)
 subscriber.onStateSnapshot('encoded'); subscriber.onStateSnapshot('encoded', snapshot); subscriber.onStateSaved('project'); subscriber.onEffectRequest(revisionedEffect)
@@ -188,8 +195,11 @@ const invalid = [
   ['numeric pointer phase', `const bad: M.InputPayload = { ...pointer, phase: 0 }`],
   ['string pointer coordinate', `const bad: M.InputPayload = { ...pointer, x: '12' }`],
   ['missing scalar inventory', `const bad: M.InputPayload = { kind: 'number', num: 0 }`],
-  ['tick is not input', `const bad: M.InputEvent = tick`],
-  ['string tick elapsed', `const bad: M.TickEvent = { ...tick, elapsed: '16' }`],
+  ['invalid pause reason', `const bad: M.PauseReason = 'COMPOSING'`],
+  ['string uncommitted edit flag', `const bad: M.EditsState = { ...edits, uncommitted: 'true' }`],
+  ['numeric pending edit flag', `const bad: M.EditsState = { ...edits, pending: 1 }`],
+  ['missing uncommitted edit flag', `const bad: M.EditsState = { pending: true }`],
+  ['missing pending edit flag', `const bad: M.EditsState = { uncommitted: false }`],
   ['string draw node', `const bad: M.DrawRequest = { ...draw, nodeId: '7' }`],
   ['missing draw revision', `const bad: M.DrawRequest = { nodeId: 7, entry: 'draw' }`],
   ['string draw revision', `const bad: M.DrawRequest = { ...draw, surfaceRevision: '3' }`],
@@ -252,8 +262,8 @@ for (const status of ['COALESCED', 'BACKPRESSURE', 'REJECTED']) {
   invalid.push([status + ' forbids sequence', `const bad: M.AdmissionResult = { status: '${status}', inputSeq: 1${status === 'REJECTED' ? ", reason: 'closed'" : ''} }`])
   invalid.push([status + ' narrowed sequence absent', `function bad(result: M.AdmissionResult) { if (result.status === '${status}') return result.inputSeq }`])
 }
-for (const type of ['InputEvent', 'TickEvent', 'SurfaceFrameEvent']) {
-  const value = { InputEvent: 'input', TickEvent: 'tick', SurfaceFrameEvent: 'surface' }[type]
+for (const type of ['InputEvent', 'EditsState', 'SurfaceFrameEvent']) {
+  const value = { InputEvent: 'input', EditsState: 'edits', SurfaceFrameEvent: 'surface' }[type]
   for (const field of ['inSeq', 'inputSeq', 'leaseId']) invalid.push([type + ' rejects stale ' + field, `const bad: M.${type} = { ...${value}, ${field}: ${field === 'leaseId' ? "'opaque'" : '1'} }`])
 }
 for (const [name, text] of invalid) check(name, text, false)

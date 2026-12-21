@@ -33,7 +33,7 @@ for (const name of ['configure', 'enabled', 'emit', 'digest', 'snapshot', 'frame
 }
 const renderer = fs.readFileSync(path.join(sourceRoot, 'components/VeraPreview.ets'), 'utf8')
 const required = ['EXECUTE', 'INPUT_APPLIED', 'SNAPSHOT', 'FRAME', 'SAVE', 'EFFECT_REQUEST', 'EFFECT_RESULT',
-  'FIELD_ACTION_ENQUEUE', 'FIELD_ACTION_APPLY', 'FIELD_ACTION_DROP', 'TICK_DELIVERED', 'TICK_SKIPPED',
+  'FIELD_ACTION_ENQUEUE', 'FIELD_ACTION_APPLY', 'FIELD_ACTION_DROP', 'TICK_DUE', 'TICK_FLUSHED', 'TICK_DELIVERED', 'TICK_SKIPPED',
   'SURFACE_FRAME', 'SURFACE_SKIPPED', 'DRAW', 'RESUME_STATE_RELOAD', 'TIMERS_STOPPED', 'ERROR']
 const results = [], observed = new Set()
 const secret = 'private-payload-7f3c9a'
@@ -131,7 +131,7 @@ function devParameterProbe() {
   }
   return {p, toggles, calls, extracts}
 }
-function probe(askBeforeCalls = false) {
+function probe(askBeforeCalls = false, previewMocks = {}) {
   global.ObservedV2 = value => value
   global.Trace = () => {}
   const V = loadVera('VeraInterpreter'), U = loadVera('VeraUi')
@@ -236,7 +236,7 @@ function probe(askBeforeCalls = false) {
     '../vera/VeraUi': {UiHostEnvironment: Host, decodeVeraUi: value => value},
     '../vera/VeraGfx': {...loadVera('VeraGfx'), decodeGfx: value => value},
     '../vera/VeraStateCarry': loadVera('VeraStateCarry'),
-    './trace/StageTrace': {StageTrace, StateLifecycleDiag: loadSource(traceFile).StateLifecycleDiag}, '../vera/VeraConsentStore': {consent: mocks.consent},
+    '../vera/VeraConsentStore': {consent: mocks.consent},
     '../vera/VeraIntents': {runRawIntent: platform}, '../vera/VeraSdkBackend': {runSdkAdapter: platform}
   }
   const cache = new Map()
@@ -246,12 +246,13 @@ function probe(askBeforeCalls = false) {
     const code = compileRuntime(fs.readFileSync(file, 'utf8'), file)
     const mod = {exports: {}}
     cache.set(file, mod)
-    new Function('require', 'module', 'exports', 'Date', 'console', code)(id => {
+    new Function('require', 'module', 'exports', 'Date', 'console', 'setInterval', 'clearInterval', code)(id => {
       if (Object.hasOwn(dependencies, id)) return dependencies[id]
       if (id.startsWith('@kit.') || id === 'libllama.so') return forbidden(id)
       assert(id.startsWith('.'), 'unexpected runtime dependency ' + id)
-      return load(path.resolve(path.dirname(file), id + '.ets'))
-    }, mod, mod.exports, mocks.Date, mocks.console)
+      const dependency = path.resolve(path.dirname(file), id + '.ets')
+      return dependency === traceFile ? loadSource(traceFile) : load(dependency)
+    }, mod, mod.exports, mocks.Date, mocks.console, mocks.setInterval, mocks.clearInterval)
     return mod.exports
   }
   const format = load(path.join(sourceRoot, 'runtime/StateFileFormat.ets'))
@@ -283,7 +284,7 @@ function probe(askBeforeCalls = false) {
   const runtime = new InProcessHost(() => now)
   const deliverEffects = runtime.deliverEffects.bind(runtime)
   runtime.deliverEffects = (record, effects, version = runtime.publication.hostVersion(record)) => deliverEffects(record, effects, version)
-  const made = createPreview({runtime, HostOperationFailure, HostEffectsBridge, mocks, askBeforeCalls})
+  const made = createPreview({runtime, HostOperationFailure, HostEffectsBridge, mocks: {...mocks, ...previewMocks}, askBeforeCalls})
   p = made.probe
   const createActor = runtime.createActor
   runtime.createActor = function(record) {
@@ -296,7 +297,7 @@ function probe(askBeforeCalls = false) {
   Object.assign(p, {vbc2: 'fixture', persistKey: 'fixture/version', appForeground: true,
     stamp: () => 'fixture-stamp', onStateSnapshot: encoded => snapshots.push(encoded),
     partPoses: () => [], flushFields() {}, reconcileFields() {}, reconcileTheme() {},
-    reconcileTimers() {}, reconcileSpin() {}, reconcileMotion() {},
+    reconcileSpin() {}, reconcileMotion() {},
     reconcileBackHandler() {}, reconcileSurfaces() {}, countFrame() {}, t: () => ({}),
     getUIContext: () => ({vp2px: value => value, getMediaQuery: () => ({matchMediaSync() {
       if (faults.media) throw Error('fixture media')
@@ -310,7 +311,28 @@ function probe(askBeforeCalls = false) {
     request: value => effectRequest(p, value),
     controller: () => p.effectsBridge.binding.controller,
     paints: () => paints,
-    elapse(ms) { now += ms }, fire() { assert.equal(timers.size, 1); [...timers.values()][0].callback() }}
+    reconcileTicker(tickerId, interval) {
+      const actor = f.actor()
+      actor.tickers.reconcile(Object.assign(new U.VeraUiNode(), {
+        kind: 'ticker', tickerId, minimum: interval, action: 'tick', checked: true
+      }))
+      const running = actor.tickers.running.get(tickerId)
+      assert(running, 'AppActor did not schedule the ticker')
+      const tickerTimers = [...actor.env.timers].filter(([key]) => key.startsWith('ticker:'))
+      assert.equal(tickerTimers.length, 1)
+      const handle = actor.env.timers.get('ticker:' + tickerId)
+      assert.equal(timers.get(handle)?.interval, interval)
+      return running
+    },
+    elapse(ms) { now += ms },
+    async fire() {
+      const handles = [...f.actor().env.timers].filter(([key]) => key.startsWith('ticker:'))
+      assert.equal(handles.length, 1)
+      timers.get(handles[0][1]).callback()
+      await settle()
+      await runtime.whenIdle()
+      await settled(p)
+    }}
   fixtures.add(f)
   return f
 }
@@ -712,53 +734,77 @@ async function main() {
     const records = capture(), f = probe(), {p, calls} = f
     await loaded(p); calls.length = 0; records.length = 0
     const state = await f.state(), tickerId = 'clock:' + state.value
-    const config = Object.freeze({interval: 1000, action: 'tick'})
-    p.startTimer(tickerId, config)
-    p.appForeground = false; f.elapse(1000); f.fire()
+    const running = f.reconcileTicker(tickerId, 1000), {ticker, lastFire} = running
+    assert.deepEqual({tickerId: ticker.tickerId, interval: ticker.interval, action: ticker.action},
+      {tickerId, interval: 1000, action: 'tick'})
+    p.appForeground = false; p.onForegroundChanged(); f.elapse(1000); await f.fire()
     assert(!calls.some(call => call.action === 'tick'))
-    assert(events(records).includes('TICK_SKIPPED'))
-    p.appForeground = true; f.elapse(1000); f.fire()
-    await settled(p)
-    sequence(records, ['TICK_SKIPPED', 'TICK_DELIVERED', 'EXECUTE', 'INPUT_APPLIED'])
+    assert.equal(records.find(record => record.event === 'TICK_SKIPPED')?.attributes.reason, 'BACKGROUND')
+    assert.equal(running.lastFire, lastFire)
+    p.appForeground = true; p.onForegroundChanged(); f.elapse(1000); await f.fire()
+    sequence(records, ['TICK_SKIPPED', 'TICK_DUE', 'TICK_FLUSHED', 'TICK_DELIVERED', 'EXECUTE', 'INPUT_APPLIED'])
     assert.equal(calls.find(call => call.action === 'tick').args[1].value, 2000)
-    for (const event of ['TICK_SKIPPED', 'TICK_DELIVERED']) {
+    assert.equal(running.lastFire, lastFire + 2000)
+    assert.equal(f.actor().tickers.flushes.size, 0)
+    assert(![...f.actor().env.timers.keys()].some(key => key.startsWith('flush:')))
+    assert.equal(records.find(record => record.event === 'TICK_DELIVERED').attributes.class, 'slow')
+    for (const event of ['TICK_SKIPPED', 'TICK_DUE', 'TICK_FLUSHED', 'TICK_DELIVERED']) {
       assert.equal(records.find(record => record.event === event).attributes.tickerId, StageTrace.digest(tickerId))
     }
     records.length = 0; calls.length = 0
-    p.fieldEdits.set({}, {composing: true}); f.fire()
-    assert(events(records).includes('TICK_SKIPPED')); assert.equal(calls.length, 0)
-    const ticks = records.filter(record => record.event === 'TICK_SKIPPED' || record.event === 'TICK_DELIVERED')
-    assert(ticks.length > 0)
-    assert(ticks.every(record => record.attributes.tickerId === StageTrace.digest(tickerId)))
-    assert.deepEqual([...p.timerConfigs], [[tickerId, config]])
-    assert.strictEqual(p.timerConfigs.get(tickerId), config)
+    const composingTicker = f.reconcileTicker(tickerId, 1000), beforeComposing = composingTicker.lastFire
+    p.fieldEdits.set({}, {composing: true}); p.syncEditGate(); f.elapse(1000); await f.fire()
+    assert.deepEqual(records.filter(record => record.event === 'TICK_SKIPPED').map(record => record.attributes),
+      [{reason: 'COMPOSING', tickerId: StageTrace.digest(tickerId)}])
+    assert.equal(calls.length, 0)
+    assert.equal(composingTicker.lastFire, beforeComposing)
     assert.equal(state.value, secret)
-    assert.deepEqual(config, {interval: 1000, action: 'tick'})
     privateRecords(captured, [secret, tickerId])
-    p.fieldEdits.clear(); p.stopAllTimers('RELEASE')
+    const actor = f.actor()
+    p.fieldEdits.clear(); p.syncEditGate()
+    p.aboutToDisappear(); await settled(p)
+    assert.equal(actor.tickers.running.size, 0)
     assert.equal(f.timers.size, 0)
+    assert.equal(composingTicker.ticker.isCurrent(), false)
     assert(events(records).includes('TIMERS_STOPPED'))
     privateRecords(records)
   })
   await test('real surface gates, frame execution and draw keep effects fenced', async () => {
-    const records = capture(), f = probe(), {p, calls, surface} = f
+    const displaySync = {create: () => ({setExpectedFrameRateRange() {}, on() {}, start() {}, stop() {}, off() {}})}
+    const records = capture(), f = probe(false, {displaySync}), {p, calls, surface} = f
     await loaded(p); p.liveSurfaces = [surface]
     surface.liveGeneration = p.liveGeneration
     p.surfaces.set(surface, {ready: true, visible: true, width: 100, height: 100, ctx: {}})
     records.length = 0; calls.length = 0
     p.pageHidden = true; p.surfaceFrame()
-    assert(events(records).includes('SURFACE_SKIPPED')); assert.equal(calls.length, 0)
-    p.pageHidden = false; p.fieldEdits.set({}, {composing: true}); p.surfaceFrame()
     assert.equal(calls.length, 0)
-    p.fieldEdits.clear(); records.length = 0; f.elapse(16); p.surfaceFrame()
+    p.pageHidden = false; p.fieldEdits.set({}, {composing: true}); p.surfaceFrame()
+    assert.deepEqual(records.filter(record => record.event === 'SURFACE_SKIPPED').map(record => record.attributes.reason),
+      ['PAGE_HIDDEN', 'COMPOSING'])
+    assert.equal(calls.length, 0)
+    p.fieldEdits.clear(); p.startSurfaceLoop()
+    records.length = 0; f.elapse(16); p.surfaceFrame()
     await settled(p)
     sequence(records, ['EXECUTE', 'DRAW', 'SURFACE_FRAME'])
     assert.deepEqual(records.find(record => record.event === 'SURFACE_FRAME').attributes,
       {actions: ['step'], draws: ['draw'], save: 'NOT_DUE'})
     assert.equal(p.error, '')
-    assert.equal(calls.find(call => call.action === 'step').allowed, true)
+    const step = calls.find(call => call.action === 'step')
+    assert.equal(step.allowed, true)
+    assert.equal(step.args[1].value, 16)
     assert.equal(calls.find(call => call.action === 'draw').allowed, false)
     assert.equal(f.paints(), 1)
+
+    records.length = 0; calls.length = 0
+    p.appForeground = false; p.onForegroundChanged(); f.elapse(1500); p.surfaceFrame()
+    assert.equal(calls.length, 0)
+    p.appForeground = true; p.onResume(); p.surfaceFrame(); await settled(p)
+    sequence(records, ['RESUME_STATE_RELOAD', 'EXECUTE', 'DRAW', 'SURFACE_FRAME'])
+    assert.deepEqual(calls.filter(call => call.action === 'step').map(call => call.args[1].value), [1000])
+    f.elapse(1500); p.surfaceFrame(); await settled(p)
+    assert.deepEqual(calls.filter(call => call.action === 'step').map(call => call.args[1].value), [1000, 100])
+    assert.equal(records.filter(record => record.event === 'SURFACE_FRAME').length, 2)
+
     surface.action = 'trap'; records.length = 0; p.surfaceFrame()
     await settled(p)
     sequence(records, ['ERROR', 'TIMERS_STOPPED'])
@@ -857,6 +903,7 @@ async function main() {
       assert.equal(saves.length, 1, 'effects require a durable commit regardless of the later edit gate')
       sequence(records, ['STATE_COMMIT_BEGIN', 'STATE_COMMIT_OK', 'EFFECT_REQUEST'])
       assert.equal(f.actor().lastSurfaceSave, loopStartedAt)
+      assert.equal(calls.find(call => call.action === 'step').args[1].value, 16)
       assert(calls.some(call => call.action === 'draw'))
       sequence(records, ['EFFECT_REQUEST', 'DRAW', 'EXECUTE', 'FRAME', 'SURFACE_FRAME'])
       assert.equal(records.at(-1).event, 'SURFACE_FRAME')
@@ -948,16 +995,19 @@ async function main() {
   await test('MOCKED fixed-step fast ticker defers pending edits and retains elapsed gap', async () => {
     const records = capture(), f = probe(), {p, calls} = f
     await loaded(p); calls.length = 0
-    p.startTimer('fast-clock', {interval: 16, action: 'tick'})
-    p.fieldEdits.set({}, {composing: false})
-    for (let step = 0; step < 3; step++) { f.elapse(16); f.fire() }
+    const running = f.reconcileTicker('fast-clock', 16), {lastFire} = running
+    p.fieldEdits.set({}, {composing: false}); p.syncEditGate()
+    for (let step = 0; step < 3; step++) { f.elapse(16); await f.fire() }
     assert.deepEqual(records.filter(record => record.event === 'TICK_SKIPPED').map(record => record.attributes.reason),
       ['PENDING_EDIT', 'PENDING_EDIT', 'PENDING_EDIT'])
     assert(!calls.some(call => call.action === 'tick'))
-    p.fieldEdits.clear(); f.elapse(16); f.fire(); await settled(p)
+    assert.equal(running.lastFire, lastFire)
+    p.fieldEdits.clear(); p.syncEditGate(); f.elapse(16); await f.fire()
     assert.equal(calls.find(call => call.action === 'tick').args[1].value, 64)
+    assert.equal(running.lastFire, lastFire + 64)
     assert.equal(records.find(record => record.event === 'TICK_DELIVERED').attributes.class, 'fast')
-    p.stopAllTimers('RELEASE')
+    assert(!records.some(record => record.event === 'TICK_DUE' || record.event === 'TICK_FLUSHED'))
+    p.aboutToDisappear(); await settled(p)
   })
   await test('MOCKED preview-mode transitions and dark callbacks redraw without persistence', async () => {
     const records = capture(), {p, V, snapshots, saves, calls, media, faults} = probe()

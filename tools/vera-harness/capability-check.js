@@ -247,13 +247,16 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
        if(key==='statSync')return file=>worker.workerActive()?target.statSync(file):worker.memory.statSync(file)
        return target[key]
      }})
-     let tick, machines=0
+      let now=0, machines=0
+      const timers=new Map()
      const actors=fixture({dependencies:{
        '@kit.CoreFileKit':{fileIo:filesystem},
        '@ohos.fileio':{default:worker.legacyFilesystem},
        '@kit.ArkTS':{taskpool:worker.taskpool,util:worker.util},
        '@kit.CryptoArchitectureKit':{cryptoFramework:worker.cryptoFramework},
        '@kit.BasicServicesKit':{systemDateTime:{TimeType:{STARTUP:0},getUptime:()=>require('node:perf_hooks').performance.now()}},
+       '@kit.NetworkKit':{},
+       '@kit.BackgroundTasksKit':{},
        '../vera/FormUpdater':{scheduleCardRefresh(){}},
       '../vera/VeraInterpreter':{...V,VirtualMachine:class extends V.VirtualMachine {constructor(...args){super(...args);machines++}}},
       '../vera/VeraUi':U,
@@ -261,17 +264,21 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
       '../vera/VeraStateCarry':loadVera('VeraStateCarry'),
       '../vera/VeraConsentStore':{consent:{has:()=>false,remember(){}}},
       '../vera/VeraIntents':{runRawIntent:()=>{throw Error('Unexpected intent')}},
-      '../vera/VeraSdkBackend':{runSdkAdapter:()=>{throw Error('Unexpected SDK call')}},
-      './trace/StageTrace':trace
+       '../vera/VeraSdkBackend':{runSdkAdapter:()=>{throw Error('Unexpected SDK call')}},
+       './trace/StageTrace':trace,'../trace/StageTrace':trace
+
     }})
      const {store}=actors.load('ProjectStore');store.init('/capability-fixture')
      const values=()=>[...worker.disk.keys()].filter(file=>file.endsWith('.state.json'))
      const {InProcessHost,HostOperationFailure}=actors.load('../runtime/InProcessHost')
     const {HostEffectsBridge}=actors.load('../runtime/HostEffectsBridge')
-    const runtime=new InProcessHost(), errors=[]
+     const {AppActor}=actors.load('../runtime/AppActor')
+     const actorEnv={now:()=>now,random:()=>0.5,
+       startTimer(id,interval,callback){timers.set(id,{interval,callback})},
+       stopTimer(id){timers.delete(id)}}
+     const runtime=new InProcessHost(undefined,(callbacks,record)=>new AppActor(callbacks,record,runtime.stateServices,actorEnv)), errors=[]
     const {probe:controller}=createPreview({runtime,HostOperationFailure,HostEffectsBridge,mocks:{
       StageTrace,armReveal:()=>{},scheduleCardRefresh:()=>{},
-      setInterval:fn=>{tick=fn;return 1},clearInterval:()=>{},
       console:{info(){},warn(){},error(...args){errors.push(args.join(' '))}}
     }})
     const snapshots=[], trees=[], render=controller.renderView.bind(controller)
@@ -316,15 +323,27 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
        assert.equal(count(await store.loadState('chat-fixture','1',controller.stamp())),13);assert.equal(count(await snapshot()),13)
        assert.equal(walk(trees.at(-1)).find(node=>node.kind==='numbertext').numberValue,13)
 
-      controller.startTimer('fixture',{interval:100,action:'change'});controller.appForeground=false
-      const stateBefore=await snapshot(), snapshotsBefore=snapshots.length, lastFire=controller.timerLastFire.get('fixture')
-      tick();await pause();assert.equal(await snapshot(),stateBefore);assert.equal(snapshots.length,snapshotsBefore);assert.equal(controller.timerLastFire.get('fixture'),lastFire)
+      const record=runtime.registry.get(controller.handle.appId), actor=record.actor, tickerId='fixture'
+       actor.tickers.reconcile(Object.assign(new U.VeraUiNode(),{kind:'ticker',tickerId,minimum:100,action:'change',checked:true}))
+       const running=actor.tickers.running.get(tickerId), timer=timers.get('ticker:'+tickerId)
+      assert(running);assert.equal(timer?.interval,100)
+       const {ticker,lastFire}=running
+       controller.appForeground=false;controller.onForegroundChanged()
+       const stateBefore=await snapshot(), snapshotsBefore=snapshots.length
+       now+=timer.interval;timer.callback()
+       assert(!record.mailbox.some(entry=>entry.kind==='HOT_TICK'&&entry.key===tickerId),
+         'the actor skips a hot firing before admission while the preview is in the background')
+      await runtime.whenIdle()
+      assert.equal(await snapshot(),stateBefore);assert.equal(snapshots.length,snapshotsBefore)
+       assert.equal(running.lastFire,lastFire);assert(ticker.isCurrent())
+       assert.equal(now-running.lastFire,timer.interval,'background firing keeps elapsed time for the next tick')
       let stopped=0;const stopSurfaceLoop=controller.stopSurfaceLoop.bind(controller)
       controller.stopSurfaceLoop=(...args)=>{stopped++;return stopSurfaceLoop(...args)}
       const released=controller.handle
       controller.aboutToDisappear();await controller.operations
       assert.deepEqual(errors,[]);assert.equal(controller.flushFailure,null)
-      assert.equal(stopped,1);assert.equal(controller.timers.size,0);assert.equal(controller.timerConfigs.size,0);assert.equal(controller.timerLastFire.size,0)
+      assert.equal(stopped,1);assert.equal(actor.tickers.running.size,0);assert.equal(actor.tickers.flushes.size,0)
+      assert.equal(timers.size,0);assert.equal(ticker.isCurrent(),false)
       assert.equal(controller.handle,null);await assert.rejects(runtime.requestSnapshot(released),/INVALID_HANDLE/)
     } finally {await runtime.dispose()}
 

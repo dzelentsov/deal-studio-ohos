@@ -1653,7 +1653,7 @@ const hostBaseline = {
     "import { UiHostEnvironment, HostEffect, VeraUiNode, decodeVeraUi } from '../vera/VeraUi';",
     'export interface AppActorTurnEffects extends AppActorTurnVersion { readonly effects: HostEffect[]; }',
     'export interface AppActorTurnCallbacks { snapshot: (snapshot: AppActorTurnSnapshot) => void; effects: (delivery: AppActorTurnEffects) => void; render: (version: AppActorTurnVersion, pure: (call: AppActorTurnCall) => RuntimeValue) => void | Promise<void>; error: (error: AppActorTurnError) => void; durable?: () => void; saved?: (version: AppActorTurnVersion) => void; resumed?: (changed: boolean) => void; }',
-    'export interface AppActorCallbacks { render: (paint: boolean, reveal: boolean, version?: AppActorTurnVersion) => void | Promise<void>; snapshot: (encoded: string, version?: AppActorTurnVersion) => void; saved: (projectId: string) => void; effects: (effects: HostEffect[], version?: AppActorTurnVersion) => void; error: (kind: string, message: string) => void; version?: (version: AppActorTurnVersion) => void; durable?: () => void; identity?: () => string; generation?: () => number; recoveryOwner?: (owner: ProjectStateRecoveryOwner | null) => void; }'
+    'export interface AppActorCallbacks { render: (paint: boolean, reveal: boolean, version?: AppActorTurnVersion) => void | Promise<void>; snapshot: (encoded: string, version?: AppActorTurnVersion) => void; saved: (projectId: string) => void; effects: (effects: HostEffect[], version?: AppActorTurnVersion) => void; error: (kind: string, message: string) => void; version?: (version: AppActorTurnVersion) => void; durable?: () => void; identity?: () => string; generation?: () => number; recoveryOwner?: (owner: ProjectStateRecoveryOwner | null) => void; enqueueTickerFiring?: (firing: TickerFiring) => void; tickerPort?: ActorTickerPort; }'
   ],
   'entry/src/main/ets/runtime/AppActor.ets:AppActorTurnCoordinator': ['private host: UiHostEnvironment;'],
   'entry/src/main/ets/runtime/AppActor.ets:AppActorTurnCoordinator.constructor': [
@@ -1700,7 +1700,7 @@ const hostBaseline = {
   'entry/src/main/ets/runtime/AppActor.ets:AppActor.dispose': ['this.host = null;'],
   'entry/src/main/ets/runtime/AppActor.ets:AppActor.pure': ['this.host!.effectsAllowed = false;'],
   'entry/src/main/ets/runtime/HostPublication.ets:<module>': ["import type { VeraUiNode } from '../vera/VeraUi';"],
-  'entry/src/main/ets/runtime/shared/FrameBuilder.ets:<module>': ["import type { VeraUiNode } from '../../vera/VeraUi';"],
+  'entry/src/main/ets/runtime/shared/ActorTickers.ets:<module>': ["import type { VeraUiNode } from '../../vera/VeraUi';"],
   'entry/src/main/ets/runtime/InProcessHost.ets:<module>': ["import { HostEffect } from '../vera/VeraUi';"],
   'entry/src/main/ets/runtime/WidgetFrameBuilder.ets:<module>': ["import { UiHostEnvironment, VeraUiNode, decodeVeraUi, formatVeraNumber } from '../vera/VeraUi';"],
   'entry/src/main/ets/runtime/WidgetFrameBuilder.ets:WidgetFrameHost': [
@@ -1794,6 +1794,7 @@ const hostBaseline = {
   'entry/src/main/ets/vera/VeraUi.ets:UiHostSafetyScope.accept': ["this.settle('accept');"],
   'entry/src/main/ets/vera/VeraUi.ets:UiHostSafetyScope.rollback': ["this.settle('rollback');"],
   'entry/src/main/ets/vera/VeraUi.ets:UiHostSafetyScope.discard': ["this.settle('discard');"],
+  'entry/src/main/ets/runtime/shared/FrameBuilder.ets:<module>': ["import type { VeraUiNode } from '../../vera/VeraUi';"],
   'entry/src/main/ets/vera/VeraInterpreter.ets:VirtualMachine.beginTurn': ['hostScope = this.host.beginSafetyTurn(() => this.reserveHost(token));'],
   'entry/src/main/ets/vera/VeraInterpreter.ets:VirtualMachine.executeSafety': ['this.host.setSafetyPure(true);', 'this.host.setSafetyPure(false);'],
   'entry/src/main/ets/vera/VeraUi.ets:UiHostEnvironment': [

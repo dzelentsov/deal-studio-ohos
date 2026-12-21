@@ -2102,6 +2102,8 @@ runtime/AppActor.ets
 ["signature","constructor ( call: AppActorTurnCall ) RuntimeValue"]
 @AppActor
 ["signature","constructor ( call: AppActorTurnCall ) RuntimeValue"]
+@AppActor.constructor
+["(action: string, elapsed: number): Promise<void> => this.dispatch(action, new VeraNumberValue(elapsed), true, 'TICK')",[]]
 @AppActor.render
 ["signature","constructor ( call: AppActorTurnCall ) RuntimeValue"]
 @AppActor.activate
@@ -2179,7 +2181,6 @@ runtime/InProcessHost.ets
 ["new VeraNumberValue(0)",[]]
 @InProcessHost.runTurn
 ["actor.dispatch(entry.input!.action, this.payload(entry.input!.payload), entry.input!.persist, entry.input!.kind, entry.input!.skipIfSame || false)",[["case","'INPUT'"]]]
-["actor.dispatch(entry.tick!.action, new VeraNumberValue(entry.tick!.elapsed), true, 'TICK')",[["case","'TICK'"]]]
 ["actor.dispatch(effect.handler, new VeraStringValue(entry.text), true, 'EFFECT_RESULT')",[["case","'EFFECT_RESULT'"]]]
 ["attempt<void>(() => chain(actor.move(entry.input!.action, this.payload(entry.input!.payload)), () => {\n    if (entry.inputSeq !== undefined) {\n        record.appliedSeq = Math.max(record.appliedSeq, entry.inputSeq!);\n    }\n    if (this.disposed || entry.input!.draws.length === 0) {\n        return;\n    }\n    return this.publication.surfaceRender(record, entry.input!.draws, actor.viewDue(this.now()), this.now() - started);\n}), (error: Error): void => {\n    actor.clearEffects();\n    this.report(record, 'move', error.message);\n})",[["case","'MOVE'"]]]
 runtime/shared/StatePort.ets
@@ -3483,7 +3484,7 @@ runtime/AppActor.ets
 ["AppActor.dispose","this.manager = null",[["try","finally"]]]
 ["AppActor.worldDirty","this.manager !== null && this.manager!.status().dirty",[]]
 runtime/InProcessHost.ets
-["InProcessHost.createActor","actor = this.actorFactory === null ? new AppActor(callbacks, record, this.stateServices) :\n    this.actorFactory!(callbacks, record)",[]]
+["InProcessHost.createActor","actor = this.actorFactory === null ? new AppActor(callbacks, record, this.stateServices, new RealActorEnv(this.now)) :\n    this.actorFactory!(callbacks, record)",[]]
 runtime/StateManager.ets
 ["StateManager.notifyIdle","this.pending !== 0 || this.active !== null",[["if","this.pending !== 0 || this.active !== null","condition"]]]
 ["StateManager.whenIdle","this.pending !== 0 || this.active !== null",[["loop","this.pending !== 0 || this.active !== null"]]]

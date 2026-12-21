@@ -6,6 +6,9 @@ import { decodeGfx, GfxOp } from '../vera/VeraGfx'
 import { decodeScene, WorldSpec as SceneSpec } from '../vera/VeraScene'
 import { carryState } from '../vera/VeraStateCarry'
 import { STATE_MAX_BYTES } from './shared/Limits'
+import { ActorEnv, RealActorEnv } from './shared/ActorEnv'
+import type { ActorTickerPort, TickerDue, TickerFiring } from './shared/ActorPorts'
+import { ActorTickers } from './shared/ActorTickers'
 import type { StateServices } from './shared/StateServices'
 import type { ProjectStateRecoveryOwner } from '../vera/ProjectStateMigration'
 import { StateManager, StateManagerOptions } from './StateManager'
@@ -976,6 +979,8 @@ export interface AppActorCallbacks {
   identity?: () => string
   generation?: () => number
   recoveryOwner?: (owner: ProjectStateRecoveryOwner | null) => void
+  enqueueTickerFiring?: (firing: TickerFiring) => void
+  tickerPort?: ActorTickerPort
 }
 
 class AppActorStorageFactory implements StateStorageFactory {
@@ -1057,12 +1062,23 @@ export class AppActor implements HostActor {
   private saveFailure: Error | null = null
   private callbacksActive: number = 0
   private pendingInitializations: number = 0
+  private env: ActorEnv
+  readonly tickers: ActorTickers
 
-  constructor(callbacks: AppActorCallbacks, traceOwner: Object, services: StateServices) {
+  constructor(callbacks: AppActorCallbacks, traceOwner: Object, services: StateServices,
+      env: ActorEnv = new RealActorEnv()) {
     this.callbacks = callbacks
     this.traceOwner = traceOwner
     this.services = services
-}
+    this.env = env
+    this.tickers = new ActorTickers(env, traceOwner, {
+      alive: (): boolean => this.ready() && this.mode !== 'PREVIEW',
+      enqueue: (firing: TickerFiring): void => { this.callbacks.enqueueTickerFiring?.(firing) },
+      emitDue: (due: TickerDue): void => { this.callbacks.tickerPort?.emitTickerDue(due) },
+      run: (action: string, elapsed: number): Promise<void> =>
+        this.dispatch(action, new VeraNumberValue(elapsed), true, 'TICK')
+    })
+  }
 
   ready(): boolean {
     if (this.disposed || this.cancelled || !this.active || this.coordinator === null) { return false }
@@ -1165,6 +1181,7 @@ export class AppActor implements HostActor {
 
   private async retire(saveState: boolean = false): Promise<void> {
     this.active = false
+    this.tickers.stop()
     try {
       await this.closeRuntime(this.coordinator, this.manager, saveState)
     } finally {
@@ -1539,6 +1556,7 @@ export class AppActor implements HostActor {
 
   cancel(): void {
     this.cancelled = true
+    this.tickers.stop()
     this.clearEffects()
   }
 
@@ -1583,9 +1601,11 @@ export class AppActor implements HostActor {
 
   view(): VeraUiNode | null {
     if (!this.ready()) { return null }
-    this.lastViewAt = Date.now()
+    this.lastViewAt = this.env.now()
     let nodes = decodeVeraUi(this.pure('view', 'VIEW'))
-    return nodes.length > 0 ? nodes[0] : null
+    let view = nodes.length === 0 ? null : nodes[0]
+    this.tickers.reconcile(view)
+    return view
   }
 
   draw(entry: string): GfxOp[] {

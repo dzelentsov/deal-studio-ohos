@@ -23,7 +23,7 @@ new Function('require','module','exports',fs.readFileSync(require.resolve('./pre
  sourceRoot,loadSource(file){return path.resolve(file)===worldFile?worldMock:loadSource(file)}
 }:require(name),fixture,fixture.exports)
 const {createPreview,effectRequest}=fixture.exports
-const trace = loadSource(path.join(sourceRoot,'runtime/trace/StageTrace.ets')), {StageTrace} = trace
+const traceFile = path.join(sourceRoot,'runtime/trace/StageTrace.ets'), trace = loadSource(traceFile), {StageTrace} = trace
 const C = loadVera('VeraCompiler'), V = loadVera('VeraInterpreter'), U = loadVera('VeraUi')
 const output = path.resolve(runtimeMode?path.join(os.tmpdir(),'vera-visual-verification.json'):process.argv[2] || path.join(os.tmpdir(),'vera-visual-verification.json'))
 const baseline = !runtimeMode&&process.argv.includes('--capture-baseline')
@@ -40,7 +40,8 @@ const runtimeScenarios=[], runtimeNames=new Map([
 ])
 const cases = [['counter','change',1,'count',8], ['countdown','start',0,'running',true], ['expense','setBudget',140,'budget',140], ['reading','save',0,'saved',true], ['habit','complete',0,'days',4]]
 const results = [], trees = {}, contrasts = [], runtimes = new Set()
-let fieldBytecode, syncBytecode
+let fieldBytecode
+const syncBytecodes=new Map()
 const ts = process.env.VERA_TYPESCRIPT_PATH ? require(process.env.VERA_TYPESCRIPT_PATH) : require('typescript')
 function declaration(source, prefix) {
  const start=source.indexOf(prefix); assert(start>=0,prefix)
@@ -96,8 +97,7 @@ function hostModule(mocks={}, observe=()=>{}) {
   '../vera/VeraGfx':loadVera('VeraGfx'),'../vera/VeraStateCarry':loadVera('VeraStateCarry'),
   '../vera/VeraConsentStore':{consent:mocks.consent||{has:()=>false,remember(){}}},
   '../vera/VeraIntents':{runRawIntent:mocks.runRawIntent||(()=>{throw Error('Unexpected intent')})},
-  '../vera/VeraSdkBackend':{runSdkAdapter:mocks.runSdkAdapter||(()=>{throw Error('Unexpected SDK call')})},
-  './trace/StageTrace':trace
+  '../vera/VeraSdkBackend':{runSdkAdapter:mocks.runSdkAdapter||(()=>{throw Error('Unexpected SDK call')})}
  }
  function load(file) {
   file=path.resolve(file)
@@ -108,18 +108,21 @@ function hostModule(mocks={}, observe=()=>{}) {
    hostCode.set(file,compiled.outputText)
   }
   const mod={exports:{}};cache.set(file,mod)
-  new Function('require','module','exports','Date','console',hostCode.get(file))(name=>{
-   if(Object.hasOwn(dependencies,name))return dependencies[name]
-   assert(name.startsWith('.'),'Unexpected host dependency: '+name)
-   return load(path.resolve(path.dirname(file),name+'.ets'))
-  },mod,mod.exports,clock,mocks.console||{info(){},warn(){},error(){}})
+   new Function('require','module','exports','Date','console',hostCode.get(file))(name=>{
+    if(Object.hasOwn(dependencies,name))return dependencies[name]
+    assert(name.startsWith('.'),'Unexpected host dependency: '+name)
+    const dependency=path.resolve(path.dirname(file),name+'.ets')
+    return dependency===traceFile?trace:load(dependency)
+   },mod,mod.exports,clock,mocks.console||{info(){},warn(){},error(){}})
   return mod.exports
  }
  const {store}=load(path.join(sourceRoot,'vera/ProjectStore.ets'));store.init(filesDir)
  const {InProcessHost,HostOperationFailure}=load(path.join(sourceRoot,'runtime/InProcessHost.ets'))
  const {HostEffectsBridge}=load(path.join(sourceRoot,'runtime/HostEffectsBridge.ets'))
-  const runtime=new InProcessHost()
-  runtimes.add(runtime)
+   const {AppActor}=load(path.join(sourceRoot,'runtime/AppActor.ets'))
+   const runtime=new InProcessHost(undefined,mocks.actorEnv?
+    (callbacks,record)=>new AppActor(callbacks,record,runtime.stateServices,mocks.actorEnv):null)
+   runtimes.add(runtime)
 
  return {runtime,store,InProcessHost:{get:()=>runtime},HostOperationFailure,HostEffectsBridge}
 }
@@ -551,8 +554,8 @@ function draw(state: AppState): gfx.Shape[] { return []; }
 function view(state: AppState): ui.View { return ui.Column("default", [ui.Surface("default", 100, 100, "draw", "tick", "")]); }
 `).vbc2
       const f=await fieldProbe(false,null,10000,{
-       bytecode,mount:false,fields:['lastFrameAt','frameCount','frameWork','frameWorst','frameReportAt'],
-       methods:['onDestinationHidden','reconcileSurfaces','collectKind','startSurfaceLoop','stopSurfaceLoop','surfaceFrame'],constants:['SURFACE_MAX_ELAPSED_MS'],
+       bytecode,mount:false,
+       methods:['onDestinationHidden','reconcileSurfaces','collectKind','startSurfaceLoop','stopSurfaceLoop','surfaceFrame'],
        observe(action,args){if(action!=='init'&&action!=='view')executions.push({action,args})},
        mocks:{catalogKinds:()=>{events.push(['catalogue',probe.disposed,probe.pageHidden]);return []},displaySync:{create(){
         events.push(['create'])
@@ -574,7 +577,7 @@ function view(state: AppState): ui.View { return ui.Column("default", [ui.Surfac
      }
      function surfaceSnapshot(f) {
       const p=f.probe
-      return {state:f.snapshot(),ready:p.handle!==null,lastFrameAt:p.lastFrameAt,frameSplit:[...p.frameSplit],events:[...f.events],executions:[...f.executions]}
+      return {state:f.snapshot(),ready:p.handle!==null,lastSurfaceSampleAt:p.lastSurfaceSampleAt,frameSplit:[...p.frameSplit],events:[...f.events],executions:[...f.executions]}
      }
     for(const route of ['displaySync','interval']) {
      await test(`destination surfaces/${route}: initially hidden gate precedes watchers and real load`, async () => {
@@ -609,12 +612,13 @@ function view(state: AppState): ui.View { return ui.Column("default", [ui.Surfac
        const frame=f.callback(), starts=events.filter(event=>event[0]==='start').length
        frame();await f.settle();assert.equal(f.executions.filter(call=>call.action==='tick').at(-1).args[1].value,16)
        f.elapse(37);frame();await f.settle();assert.equal(f.executions.filter(call=>call.action==='tick').at(-1).args[1].value,37)
-       const last=probe.lastFrameAt
-       probe.reconcileSurfaces(false);assert.equal(f.callback(),frame);assert.equal(probe.lastFrameAt,last)
+       const last=probe.lastSurfaceSampleAt
+       assert.equal(typeof last,'number')
+       probe.reconcileSurfaces(false);assert.equal(f.callback(),frame);assert.equal(probe.lastSurfaceSampleAt,last)
        f.transition(true);assert.equal(f.active(),0);assert.equal(probe.pageHidden,true)
        const stopped=events.length;f.transition(true);assert.equal(events.length,stopped)
        f.elapse(60000);const hidden=surfaceSnapshot(f);frame();assert.deepEqual(surfaceSnapshot(f),hidden)
-       f.transition(false);assert.equal(f.active(),1);assert.equal(probe.pageHidden,false);assert.equal(probe.lastFrameAt,0)
+       f.transition(false);assert.equal(f.active(),1);assert.equal(probe.pageHidden,false);assert.equal(probe.lastSurfaceSampleAt,undefined)
        const resumed=events.length;f.transition(false);assert.equal(events.length,resumed);assert.equal(events.filter(event=>event[0]==='start').length,starts+1)
       }
       assert.equal(events.filter(event=>event[0]==='stop').length,3)
@@ -646,7 +650,7 @@ probe.destinationHidden=hidden;probe.onDestinationHidden();assert.equal(probe.pa
        probe.aboutToAppear();await f.settle()
       assert.deepEqual(events.slice(0,4),[['catalogue',false,hidden],['dark',false,hidden],['load',false,hidden],['cleanup',false,hidden]])
       assert.equal(probe.pageHidden,hidden);assert.equal(probe.disposed,false);assert.equal(f.active(),hidden?0:1)
-      if(!hidden) { assert.equal(probe.lastFrameAt,0);f.callback()();await f.settle();assert.equal(f.executions[0].args[1].value,16) }
+      if(!hidden) { assert.equal(probe.lastSurfaceSampleAt,undefined);f.callback()();await f.settle();assert.equal(f.executions[0].args[1].value,16) }
       probe.aboutToDisappear();await settlePreview(probe);assert.equal(f.active(),0)
      })
     }
@@ -704,7 +708,16 @@ probe.destinationHidden=hidden;probe.onDestinationHidden();assert.equal(probe.pa
        global.ObservedV2=c=>c;global.Trace=()=>{}
       const L=loadSource(path.join(sourceRoot,'components/VeraLiveTree.ets'))
        let now=clockStart, nextHandle=0
-       const scheduled=new Map(), history=new Map(), intervals=new Map(), calls=[], writes=[], saves=[], replies=[], snapshots=[]
+        const scheduled=new Map(), history=new Map(), intervals=new Map(), calls=[], writes=[], saves=[], replies=[], snapshots=[]
+        const actorTimers=new Map(), tickerStarts=[], tickerStops=[]
+        const actorEnv={now:()=>now,random:()=>0.5,startTimer(id,interval,callback){
+         assert(!actorTimers.has(id),'actor must stop a ticker before restarting it')
+         const timer={id,interval,callback,nextAt:now+interval}
+          actorTimers.set(id,timer);if(id.startsWith('ticker:'))tickerStarts.push(timer)
+         },stopTimer(id){
+          const timer=actorTimers.get(id)
+          if(actorTimers.delete(id)&&id.startsWith('ticker:'))tickerStops.push(timer)
+         }}
        const TouchType={Down:0,Up:1,Move:2,Cancel:3}, SliderChangeMode={Begin:0,Moving:1,End:2,Click:3}
        const platform=options.platform||(()=>new Promise((resolve,reject)=>replies.push({resolve,reject})))
        class TextInputController {
@@ -719,7 +732,7 @@ probe.destinationHidden=hidden;probe.onDestinationHidden();assert.equal(probe.pa
           const state=V.decodeRuntimeValue(file.value)
           saves.push(Object.fromEntries([...state.fields].map(([key,value])=>[key,value.value])))
          }
-          const host=hostModule({onSave,Date:{now:()=>now},consent:options.consent,runRawIntent:(...args)=>platform('intent',...args),runSdkAdapter:(...args)=>platform('sdk',...args)},(action,args=[])=>{
+          const host=hostModule({onSave,actorEnv,Date:{now:()=>now},consent:options.consent,runRawIntent:(...args)=>platform('intent',...args),runSdkAdapter:(...args)=>platform('sdk',...args)},(action,args=[])=>{
            if(options.observe)options.observe(action,args)
          if(action!=='view'&&action!=='init'&&!action.startsWith('fixture'))calls.push({action,value:args[1] instanceof V.VeraObjectValue?args[1].fields:args[1].value,at:now})
         })
@@ -739,7 +752,7 @@ probe.destinationHidden=hidden;probe.onDestinationHidden();assert.equal(probe.pa
         probe.localEffectRequest=effect=>effectRequest(probe,effect)
        Object.assign(probe,{previewOnly:false,programId:0,revision:0,liveRoot:null,hasRoot:false,error:'',pending:null,darkListener:null,liveSurfaces:[],destinationHidden:false,pageHidden:false,persistKey:'fixture/version',seedState:'',controller,
           onStateSnapshot(encoded){observed=encoded;snapshots.push(encoded)},frameSplit:[0,0,0,0],textTimers:new Map(),
-        stopAllTimers(){for(const id of [...this.timers.keys()])this.stopTimer(id)},retireWorlds(){},reconcileWorlds(){},worldsNeedFrames(){return false},tickWorlds(){},watchDarkMode(){},reconcileTheme(){},reconcileTimers(){},reconcileSpin(){},reconcileMotion(){},onBackHandlerChanged(){},reconcileSurfaces(){},paintSurfaces(){},paintSurface(){}})
+        stopAllTimers(){},retireWorlds(){},reconcileWorlds(){},worldsNeedFrames(){return false},tickWorlds(){},watchDarkMode(){},reconcileTheme(){},reconcileSpin(){},reconcileMotion(){},onBackHandlerChanged(){},reconcileSurfaces(){},paintSurfaces(){},paintSurface(){}})
        const frameProps={kind:'field',style:'default',label:'',action:'',keyboardType:'',required:false,requiredMessage:'',minLength:0,minLengthMessage:'',maxLength:-1,maxLengthMessage:'',pattern:'',patternMessage:'',email:false,emailMessage:'',enabled:true}
        const frameView=`class FixtureField { type: string; value: string; text: string; ${Object.entries(frameProps).filter(([key])=>key!=='kind').map(([key,value])=>key+': '+typeof value+';').join(' ')} }
 class FixtureRoot { type: string; style: string; children: FixtureField[]; }
@@ -775,11 +788,12 @@ function toggle(state: AppState, value: boolean): AppState { return {first: stat
 ${frameView}
 function view(state: AppState): FixtureRoot { return fixtureView(state); }
 `).vbc2
-       if(sync&&!syncBytecode) {
+        const tickerInterval=options.tickerInterval||0
+        if(sync&&!syncBytecodes.has(tickerInterval)) {
         const shape={first:'string',second:'string',note:'string',saved:'string',position:'number',log:'string',x:'number',y:'number',id:'number',phase:'string'}
         const record=overrides=>'{'+Object.keys(shape).map(key=>key+': '+(overrides[key]||'state.'+key)).join(', ')+'}'
         const handler=(name,type,overrides)=>`function ${name}(state: AppState, value: ${type}): AppState { return ${record(overrides)}; }`
-        syncBytecode=C.compileVeraSource(`
+         syncBytecodes.set(tickerInterval,C.compileVeraSource(`
 import * as ui from "std/ui"
 import * as gfx from "std/gfx"
 @jsonable class AppState { ${Object.entries(shape).map(([key,type])=>key+': '+type+';').join(' ')} }
@@ -792,12 +806,11 @@ ${handler('slideOther','number',{position:'value',log:'state.log + "o" + ui.numb
 ${handler('save','number',{saved:'state.first + "/" + state.second',log:'state.log + "save;"'})}
 ${handler('back','number',{saved:'state.first + "/" + state.second',log:'state.log + "back;"'})}
 ${handler('tick','number',{saved:'state.first + "/" + state.second',log:'state.log + "tick;"'})}
-${['old','replacement','faster','readded','nestedTick','fast','oneTick','twoTick'].map(name=>handler(name,'number',{})).join('\n')}
 ${handler('answer1','string',{saved:'state.first + "/" + state.second',log:'state.log + value + ";"'})}
 ${handler('pointer','gfx.Pointer',{saved:'state.first + "/" + state.second',log:'state.log + value.phase + ui.numberToString(value.id) + ";"',x:'value.x',y:'value.y',id:'value.id',phase:'value.phase'})}
 function draw(state: AppState): gfx.Shape[] { return []; }
-function view(state: AppState): ui.View { return ui.Column("default", [ui.TextField("default", "First", state.first, "setFirst"), ui.TextField("default", "Second", state.second, "setSecond"), ui.Text("body", state.note), ui.Slider("default", "Slider", state.position, 0, 100, "slide"), ui.Slider("default", "Other", state.position, 0, 100, "slideOther"), ui.Surface("default", 100, 100, "draw", "", "pointer"), ui.BackHandler("back")]); }
-`).vbc2
+function view(state: AppState): ui.View { return ui.Column("default", [ui.TextField("default", "First", state.first, "setFirst"), ui.TextField("default", "Second", state.second, "setSecond"), ui.Text("body", state.note), ui.Slider("default", "Slider", state.position, 0, 100, "slide"), ui.Slider("default", "Other", state.position, 0, 100, "slideOther"), ui.Surface("default", 100, 100, "draw", "", "pointer"), ui.BackHandler("back")${tickerInterval?`, ui.Ticker("default", "${tickerInterval===16?'fixture-fast':'fixture'}", ${tickerInterval}, true, "tick")`:''}]); }
+`).vbc2)
        }
          let inputApplied=()=>{}
          const appliedInputs=new WeakSet(), completeInput=probe.completeInput.bind(probe)
@@ -813,10 +826,11 @@ function view(state: AppState): ui.View { return ui.Column("default", [ui.TextFi
 
        probe.createSubscriber=generation=>{
         const subscriber=createSubscriber(generation), snapshot=subscriber.onStateSnapshot.bind(subscriber)
-        subscriber.onStateSnapshot=(encoded,envelope)=>{observed=encoded;snapshot(encoded,envelope)}
-        return subscriber
-       }
-probe.vbc2=options.bytecode||(sync?syncBytecode:fieldBytecode)
+         subscriber.onStateSnapshot=(encoded,envelope)=>{observed=encoded;snapshot(encoded,envelope)}
+
+         return subscriber
+        }
+ probe.vbc2=options.bytecode||(sync?syncBytecodes.get(tickerInterval):fieldBytecode)
          for(const name of options.methods||[])probe[name]=Probe.prototype[name]
          if(options.setup)options.setup(probe)
          if(options.mount!==false) {
@@ -864,31 +878,40 @@ now=end
           }
         const slider=probe.liveRoot?.children[3], otherSlider=probe.liveRoot?.children[4], surface=probe.liveRoot?.children[5]
        if(sync)probe.surfaces.set(surface,{width:400,height:200})
-               return {probe,runtime:host.runtime,first,second,slider,otherSlider,surface,scheduled,history,intervals,replies,calls,writes,saves,snapshots,advance,reload,frame,native,external,publishedState(name){assert(snapshots.length>0);return V.decodeRuntimeValue(JSON.parse(snapshots.at(-1))).fields.get(name).value},onInputApplied(callback){inputApplied=callback},elapse(ms){now+=ms},async setPersistence(key){probe.persistKey=key;probe.load();await settlePreview(probe);snapshots.length=0},async snapshot(){observed=await host.runtime.requestSnapshot(probe.handle);return observed},settle:()=>settlePreview(probe),dispose:()=>host.runtime.dispose(),
+                               return {probe,runtime:host.runtime,actor:probe.handle===null?null:host.runtime.registry.get(probe.handle.appId).actor,
+                 actorTimers,tickerStarts,tickerStops,async settleTicker(){await host.runtime.whenIdle();await settlePreview(probe);await host.runtime.whenIdle()},
+                 first,second,slider,otherSlider,surface,scheduled,history,intervals,replies,calls,writes,saves,snapshots,advance,reload,frame,native,external,publishedState(name){assert(snapshots.length>0);return V.decodeRuntimeValue(JSON.parse(snapshots.at(-1))).fields.get(name).value},onInputApplied(callback){inputApplied=callback},elapse(ms){now+=ms},async setPersistence(key){probe.persistKey=key;probe.load();await settlePreview(probe);snapshots.length=0},async snapshot(){observed=await host.runtime.requestSnapshot(probe.handle);return observed},settle:()=>settlePreview(probe),dispose:()=>host.runtime.dispose(),
          remove(node){probe.liveGeneration++;probe.liveRoot.children=probe.liveRoot.children.filter(child=>child!==node);probe.markLiveNodeGeneration(probe.liveRoot)},
         slide(value,mode='Moving',node=slider){probe.sliderChange(node)(value,SliderChangeMode[mode])},
         touch(phase,touches=[{id:1,x:150,y:50}],node=surface){probe.surfaceTouch(node,{type:TouchType[phase],changedTouches:touches})},
         reconcile(node,overrides){const next=Object.assign(new U.VeraUiNode(),node,overrides);probe.liveGeneration++;L.reconcile(node,next);probe.markLiveNodeGeneration(probe.liveRoot);probe.reconcileFields()},
         change(node,value,composing=false,generation=node.fieldGeneration){if(runtimeMode)probe.nativeChange(node,generation)(value,composing?{value}:undefined);else probe.changeField(node,generation,value,composing)},finish(node,generation=node.fieldGeneration){probe.finishField(node,generation)},fire(handle){assert(history.has(handle));history.get(handle).callback()},state(name){const actor=probe.handle===null?null:host.runtime.registry.get(probe.handle.appId)?.actor;return V.decodeRuntimeValue(JSON.parse(actor?.manager?.captureWorkingSnapshot()||observed)).fields.get(name).value}}
      }
-      if(runtimeMode) {
-       await test('runtime traces: fast ticker preserves pending debounce', async () => {
-        const f=await fieldProbe(true), {probe}=f
-        probe.startTimer('fixture-fast',{interval:16,action:'tick'})
-        const callback=f.intervals.get(probe.timers.get('fixture-fast')).callback
+       async function tickerGateProbe(interval,clockStart=0) {
+        const f=await fieldProbe(true,null,clockStart,{tickerInterval:interval})
+        const id=interval===16?'fixture-fast':'fixture', timer=f.actorTimers.get('ticker:'+id), running=f.actor.tickers.running.get(id)
+        assert(timer&&running,'the published view must schedule the actor ticker')
+        assert.equal(timer.interval,interval)
+        assert.equal(running.lastFire,clockStart)
+        return {...f,running,async fireTicker(){timer.callback();await f.settleTicker()}}
+       }
+       if(runtimeMode) {
+        await test('runtime traces: fast ticker preserves pending debounce', async () => {
+        const f=await tickerGateProbe(16), {probe,running,fireTicker}=f
         f.change(f.first,'pending');const timer=probe.fieldEdits.get(f.first).timer
-        await f.advance(16);callback()
-        assert.deepEqual(f.calls,[]);assert.equal(probe.timerLastFire.get('fixture-fast'),0)
+        await f.advance(16);await fireTicker()
+        assert.deepEqual(f.calls,[]);assert.equal(running.lastFire,0);assert.equal(f.actor.env.now()-running.lastFire,16)
         assert.equal(probe.fieldEdits.get(f.first).timer,timer);assert.equal(f.scheduled.get(timer).at,400)
-        await f.advance(383);callback();assert.deepEqual(f.calls,[])
+        await f.advance(383);await fireTicker();assert.deepEqual(f.calls,[]);assert.equal(running.lastFire,0)
         await f.advance(1);assert.deepEqual(f.calls,[{action:'setFirst',value:'pending',at:400}])
-         callback();await f.settle()
-         assert.deepEqual(f.calls,[{action:'setFirst',value:'pending',at:400},{action:'tick',value:400,at:400}])
-        assert.equal(f.state('saved'),'pending/other');assert.equal(f.saves.length,2)
-        probe.stopTimer('fixture-fast');f.fire(timer);await f.advance(400)
+        await fireTicker()
+        assert.deepEqual(f.calls,[{action:'setFirst',value:'pending',at:400},{action:'tick',value:400,at:400}])
+         assert.equal(running.lastFire,400)
+         assert.equal(f.state('saved'),'pending/other');assert.equal(f.saves.length,1,'the hot tick is throttled after the edit commit')
+         f.actor.tickers.stop();f.fire(timer);await f.advance(400)
         assert.equal(f.calls.length,2);assert.equal(probe.fieldEdits.size,0);assert.equal(probe.error,'')
        })
-       await test('runtime traces: pointer down/move/up after pending edit', async () => {
+        await test('runtime traces: pointer down/move/up after pending edit', async () => {
         const f=await fieldProbe(true), {probe}=f
         f.change(f.first,'pending');const timer=probe.fieldEdits.get(f.first).timer
         await f.advance(17);f.touch('Down');f.touch('Move',[{id:1,x:280,y:180}]);f.touch('Up');await f.settle()
@@ -1604,16 +1627,16 @@ else f.reconcile(surface,{[transition]:transition==='kind'?'text':'answer1'})
       })
       for(const composing of [false,true]) {
         await test('native timer: slow callback '+(composing?'skips composing':'flushes pending')+' user fields', async () => {
-         const f=await fieldProbe(true), {probe}=f
-         f.change(f.first,'draft',composing);const edit=probe.fieldEdits.get(f.first), timer=edit.timer
-         probe.startTimer('fixture',{interval:1000,action:'tick'});const callback=f.intervals.get(probe.timers.get('fixture')).callback
-         await f.advance(17);callback();await f.settle()
-         assert.deepEqual(f.calls.map(call=>call.action),composing?[]:['setFirst','tick']);assert.equal(probe.fieldEdits.get(f.first),composing?edit:undefined);assert.equal(f.scheduled.size,0)
-         assert.equal(probe.timerLastFire.get('fixture'),composing?0:17);assert.deepEqual(probe.fieldActions,[]);assert.equal(f.saves.length,composing?0:1)
-         if(!composing) { assert.equal(f.saves.at(-1).first,'draft');assert.equal(f.saves.at(-1).saved,'');assert.equal(f.publishedState('first'),'draft');assert.equal(f.publishedState('saved'),'');assert.equal(f.state('saved'),'draft/other');f.fire(timer) }
-         await f.advance(400);if(!composing)f.change(f.first,'final');f.native().submit('final');callback();await f.settle()
-         assert.deepEqual(f.calls.map(call=>call.action),composing?['setFirst','tick']:['setFirst','tick','setFirst','tick']);assert.equal(f.calls.at(-1).value,composing?417:400)
-         probe.stopTimer('fixture');await f.advance(400);assert.equal(f.saves.length,composing?1:2);assert.equal(f.saves.at(-1).first,'final');assert.equal(f.saves.at(-1).saved,composing?'':'draft/other');assert.equal(f.publishedState('first'),'final');assert.equal(f.publishedState('saved'),composing?'':'draft/other');assert.equal(f.state('saved'),'final/other');assert.equal(probe.fieldEdits.size,0);assert.equal(probe.error,'')
+          const f=await tickerGateProbe(1000), {probe,running,fireTicker}=f
+          f.change(f.first,'draft',composing);const edit=probe.fieldEdits.get(f.first), timer=edit.timer
+          await f.advance(17);await fireTicker()
+          assert.deepEqual(f.calls.map(call=>call.action),composing?[]:['setFirst','tick']);assert.equal(probe.fieldEdits.get(f.first),composing?edit:undefined);assert.equal(f.scheduled.size,0)
+           assert.equal(running.lastFire,composing?0:17);assert.equal(f.actor.env.now()-running.lastFire,composing?17:0);assert.deepEqual(probe.fieldActions,[]);assert.equal(f.saves.length,composing?0:1)
+           assert.equal(f.actor.tickers.flushes.size,0);assert.equal(f.actorTimers.size,1)
+          if(!composing) { assert.equal(f.saves.at(-1).first,'draft');assert.equal(f.saves.at(-1).saved,'');assert.equal(f.publishedState('first'),'draft');assert.equal(f.publishedState('saved'),'');assert.equal(f.state('saved'),'draft/other');f.fire(timer) }
+          await f.advance(400);if(!composing)f.change(f.first,'final');f.native().submit('final');await fireTicker()
+          assert.deepEqual(f.calls.map(call=>call.action),composing?['setFirst','tick']:['setFirst','tick','setFirst','tick']);assert.equal(f.calls.at(-1).value,composing?417:400)
+          f.actor.tickers.stop();await f.advance(400);assert.equal(f.saves.length,composing?1:2);assert.equal(f.saves.at(-1).first,'final');assert.equal(f.saves.at(-1).saved,composing?'':'draft/other');assert.equal(f.publishedState('first'),'final');assert.equal(f.publishedState('saved'),composing?'':'draft/other');assert.equal(f.state('saved'),'final/other');assert.equal(probe.fieldEdits.size,0);assert.equal(probe.error,'')
         })
         await testAsync('native async: real effect reply '+(composing?'defers through composition':'flushes pending user fields'), async () => {
          const f=await fieldProbe(true), {probe}=f
@@ -2181,150 +2204,158 @@ const f=await fieldProbe(), {probe,first}=f
         assert.match(declaration(renderer,'  private postAction('),/this\.runtime\.postInput\(this\.handle!, this\.inputEvent\(next\)\)/)
         assert(!/VeraNumberValue|VeraBooleanValue|VeraStringValue/.test(clean(renderer)),'renderer payloads stay at the DTO boundary')
      })
-      async function tickerProbe() {
-     const renderer=fs.readFileSync(path.join(sourceRoot,'components/VeraPreview.ets'),'utf8'), f=await fieldProbe(true,null,10000), probe=f.probe
-      const methods=['reconcileTimers','collectTickers','stopAllTimers','stopPartsTimer'].map(name=>declaration(renderer,'  private '+name+'(')).join('\n')
-     const compiled=ts.transpileModule(declaration(renderer,'class TimerConfig')+'\nclass Probe { '+methods+' }',{compilerOptions:{target:ts.ScriptTarget.ES2020},reportDiagnostics:true})
-     assert.deepEqual((compiled.diagnostics||[]).filter(d=>d.category===ts.DiagnosticCategory.Error),[])
-     const Probe=new Function('StageTrace','clearInterval',compiled.outputText+';return Probe')(StageTrace,id=>{stops.push(id);f.intervals.delete(id)})
-     let now=10000, surfaceStops=0
-     const starts=[], stops=[], calls=[], scheduled=f.intervals
-      for(const name of ['reconcileTimers','collectTickers','stopAllTimers','stopPartsTimer'])probe[name]=Probe.prototype[name]
-      Object.assign(probe,{spinTimer:-1,spinPeriod:0,motionTimer:-1,partsTimer:-1,motionTriggers:new Map(),poseAnims:new Map(),stopSurfaceLoop(){surfaceStops++}})
-     function syncTimers() {
-      for(const [id,timer] of scheduled)if(timer.nextAt===undefined){timer.nextAt=now+timer.interval;starts.push(id)}
-      for(const id of starts)if(!scheduled.has(id)&&!stops.includes(id))stops.push(id)
-     }
-     function collect() {
-      calls.splice(0,calls.length,...f.calls.map(call=>({action:call.action,elapsed:call.value,at:call.at})))
-      assert.equal(probe.error,'')
-     }
-     async function advance(ms) {
-      const end=now+ms
-      syncTimers()
-      while(true) {
-       const due=[...scheduled.values()].filter(timer=>timer.nextAt<=end).sort((a,b)=>a.nextAt-b.nextAt)[0]
-       if(!due)break
-       f.elapse(due.nextAt-now);now=due.nextAt;due.nextAt+=due.interval;due.callback();await f.settle();collect();syncTimers()
+    async function tickerProbe() {
+      const calls=[]
+      const f=await fieldProbe(false,null,10000)
+      const record=f.runtime.registry.get(f.probe.handle.appId)
+      f.actor.dispatch=(action,payload,persist,kind)=>{
+       assert.equal(kind,'TICK');assert.equal(persist,true)
+       calls.push({action,elapsed:payload.value,at:f.actor.env.now()})
       }
-      f.elapse(end-now);now=end;await f.settle();collect()
+      const {actorTimers:scheduled,tickerStarts:starts,tickerStops:stops}=f
+     async function advance(ms) {
+      const end=f.actor.env.now()+ms
+      while(true) {
+        const due=[...scheduled].filter(([key,timer])=>key.startsWith('ticker:')&&timer.nextAt<=end)
+         .map(([,timer])=>timer).sort((a,b)=>a.nextAt-b.nextAt)[0]
+       if(!due)break
+       f.elapse(due.nextAt-f.actor.env.now());due.nextAt+=due.interval;due.callback();await f.settleTicker()
+      }
+      f.elapse(end-f.actor.env.now());await f.settleTicker()
+      assert.equal(f.probe.error,'')
      }
-     const reconcile=probe.reconcileTimers.bind(probe), stop=probe.stopTimer.bind(probe)
-     let wanted=null
-     probe.reconcileTimers=root=>{if(root===null||root.kind==='ticker'||!root.children.some(node=>node.kind==='field'))wanted=root;reconcile(wanted);syncTimers()}
-     probe.startTimer=((start)=> (id,config)=>{start(id,config);syncTimers()})(probe.startTimer.bind(probe))
-     probe.stopTimer=id=>{stop(id);syncTimers()}
-     function schedule(callback,interval) {const id=Math.max(0,...scheduled.keys(),...starts)+1;scheduled.set(id,{callback,interval,nextAt:now+interval});starts.push(id);return id}
-     return {probe,scheduled,starts,stops,calls,schedule,advance,elapse(ms){now+=ms;f.elapse(ms)},async fire(handle){assert(scheduled.has(handle));scheduled.get(handle).callback();await f.settle();collect()},surfaceStops:()=>surfaceStops}
+      return {...f,record,scheduled,starts,stops,calls,advance}
     }
    function ticker(id='clock',interval=1000,action='old',checked=true) {
     return Object.assign(new U.VeraUiNode(),{kind:'ticker',tickerId:id,minimum:interval,action,checked,children:[]})
    }
    function tickerTree(children) { return Object.assign(new U.VeraUiNode(),{kind:'column',children}) }
-   function assertNoTickers(probe) {
-    for(const name of ['timers','timerConfigs','timerLastFire'])assert.equal(probe[name].size,0,name)
-   }
-   await test('native tickers: handler replacement preserves handle, phase and last fire', async () => {
-    const {probe,scheduled,starts,stops,calls,advance}=await tickerProbe()
-    probe.reconcileTimers(ticker())
-    const handle=probe.timers.get('clock')
-         await advance(1000);assert.deepEqual(calls,[{action:'old',elapsed:1000,at:11000}])
-         await advance(250);probe.reconcileTimers(ticker('clock',1000,'replacement'))
-    assert.equal(probe.timers.get('clock'),handle);assert.deepEqual(starts,[handle]);assert.deepEqual(stops,[])
-    assert.equal(scheduled.get(handle).nextAt,12000);assert.equal(probe.timerLastFire.get('clock'),11000)
-    assert.equal(probe.timerConfigs.get('clock').interval,1000);assert.equal(probe.timerConfigs.get('clock').action,'replacement')
-         await advance(749);assert.equal(calls.length,1)
-         await advance(1);assert.deepEqual(calls[1],{action:'replacement',elapsed:1000,at:12000});assert.equal(probe.inFlight,null)
-   })
-   await test('native tickers: in the background a tick is skipped, not stopped, and the next one carries the gap', async () => {
-    const {probe,calls,advance}=await tickerProbe()
-    probe.reconcileTimers(ticker())
-         await advance(1000);assert.equal(calls.length,1)
-    probe.appForeground=false;await advance(5000);assert.equal(calls.length,1,'nothing runs while the app is away')
-    probe.appForeground=true;await advance(1000)
-    assert.equal(calls.length,2);assert.equal(calls[1].elapsed,6000,'the first tick back counts the time away')
-   })
-   await test('native tickers: stable handler never restarts under repeated reconciliation', async () => {
-    const {probe,scheduled,starts,stops,calls,advance}=await tickerProbe()
-    probe.reconcileTimers(ticker())
-    const handle=probe.timers.get('clock')
-    for(let i=0;i<4;i++) {
-     await advance(200);probe.reconcileTimers(ticker())
-     assert.equal(probe.timers.get('clock'),handle);assert.equal(probe.timerLastFire.get('clock'),10000)
-     assert.equal(scheduled.get(handle).nextAt,11000)
-    }
-    assert.deepEqual(starts,[handle]);assert.deepEqual(stops,[]);assert.equal(calls.length,0)
-         await advance(200);assert.deepEqual(calls,[{action:'old',elapsed:1000,at:11000}])
-   })
-   await test('native tickers: interval change restarts and dispatches the new action', async () => {
-    const {probe,scheduled,starts,stops,calls,advance}=await tickerProbe()
-    probe.reconcileTimers(ticker())
-    const old=probe.timers.get('clock')
-         await advance(400);probe.reconcileTimers(ticker('clock',250,'faster'))
-    const handle=probe.timers.get('clock')
-    assert.notEqual(handle,old);assert.deepEqual(starts,[old,handle]);assert.deepEqual(stops,[old]);assert(!scheduled.has(old))
-    assert.equal(probe.timerConfigs.get('clock').interval,250);assert.equal(probe.timerLastFire.get('clock'),10400)
-    assert.equal(probe.timerConfigs.get('clock').action,'faster');assert.equal(scheduled.get(handle).nextAt,10650)
-         await advance(249);assert.equal(calls.length,0)
-         await advance(1);assert.deepEqual(calls,[{action:'faster',elapsed:250,at:10650}])
-   })
-   await test('native tickers: removal and disable clear all maps and cancel callbacks', async () => {
-    for(const root of [null,tickerTree([]),ticker('clock',1000,'old',false)]) {
-     const {probe,scheduled,stops,calls,advance}=await tickerProbe()
-     probe.reconcileTimers(ticker())
-     const handle=probe.timers.get('clock')
-     await advance(400);probe.reconcileTimers(root)
-     assertNoTickers(probe);assert.equal(scheduled.size,0);assert.deepEqual(stops,[handle])
-     await advance(2000);assert.equal(calls.length,0)
-     probe.stopTimer('clock');assertNoTickers(probe);assert.deepEqual(stops,[handle])
-    }
-   })
-   await test('native tickers: readding an id starts a fresh phase and action', async () => {
-    const {probe,scheduled,starts,stops,calls,advance}=await tickerProbe()
-    probe.reconcileTimers(ticker())
-    const old=probe.timers.get('clock')
-         await advance(400);probe.reconcileTimers(null);assertNoTickers(probe)
-         await advance(300);probe.reconcileTimers(ticker('clock',1000,'readded'))
-    const handle=probe.timers.get('clock')
-    assert.notEqual(handle,old);assert.deepEqual(starts,[old,handle]);assert.deepEqual(stops,[old])
-    assert.equal(probe.timerLastFire.get('clock'),10700);assert.equal(scheduled.get(handle).nextAt,11700)
-    assert.equal(probe.timerConfigs.get('clock').action,'readded')
-         await advance(999);assert.equal(calls.length,0)
-         await advance(1);assert.deepEqual(calls,[{action:'readded',elapsed:1000,at:11700}])
-   })
-   await test('native tickers: collection visits nested nodes and rejects inactive or invalid tickers', async () => {
-    const {probe,scheduled,calls,advance}=await tickerProbe()
-    probe.reconcileTimers(tickerTree([tickerTree([ticker('nested',100,'nestedTick')]),ticker('disabled',100,'disabled',false),ticker('zero',0),ticker('negative',-1),ticker('',100),ticker('noAction',100,'')]))
-    assert.deepEqual([...probe.timerConfigs].map(([id,config])=>[id,{interval:config.interval,action:config.action}]),[['nested',{interval:100,action:'nestedTick'}]]);assert.equal(scheduled.size,1)
-         await advance(100);assert.deepEqual(calls,[{action:'nestedTick',elapsed:100,at:10100}])
-   })
-    await test('native tickers: real elapsed time, minimum interval, transition and missing config guards', async () => {
-     const {probe,scheduled,calls,elapse,fire}=await tickerProbe()
-      probe.reconcileTimers(ticker('direct',1,'fast'))
-     const handle=probe.timers.get('direct')
-     assert.equal(probe.timerConfigs.get('direct').action,'fast');assert.equal(probe.timerConfigs.get('direct').interval,1);assert.equal(scheduled.get(handle).interval,16)
-     elapse(19.6);await fire(handle);assert.deepEqual(calls,[{action:'fast',elapsed:20,at:10019.6}])
-     const last=probe.timerLastFire.get('direct')
-     probe.transitioning=true;elapse(30);await fire(handle)
-     assert.equal(calls.length,1);assert.equal(probe.timerLastFire.get('direct'),last);assert.equal(probe.transitioning,true)
-     probe.transitioning=false;elapse(10)
-     await fire(handle);assert.deepEqual(calls[1],{action:'fast',elapsed:40,at:10059.6});assert.equal(probe.inFlight,null)
-     probe.timerConfigs.delete('direct');elapse(20);await fire(handle)
-     assert.equal(calls.length,2);assert.equal(probe.inFlight,null)
+    await test('actor tickers: handler replacement preserves timer, phase and last fire', async () => {
+      const {actor,record,scheduled,starts,stops,calls,advance,elapse,settleTicker}=await tickerProbe()
+      actor.tickers.reconcile(ticker())
+      const timer=scheduled.get('ticker:clock'), running=actor.tickers.running.get('clock'), old=running.ticker
+      await advance(1000);assert.deepEqual(calls,[{action:'old',elapsed:1000,at:11000}])
+      elapse(250);timer.callback()
+       assert(record.mailbox.some(entry=>entry.kind==='TICK_FIRING'&&entry.tickerFiring?.ticker===old&&entry.key==='clock'))
+      actor.tickers.reconcile(ticker('clock',1000,'replacement'))
+      await settleTicker();assert.equal(calls.length,1,'queued firing for the old action is stale')
+      assert.equal(old.isCurrent(),false)
+     assert.equal(actor.tickers.running.get('clock'),running);assert.equal(scheduled.get('ticker:clock'),timer)
+     assert.deepEqual(starts,[timer]);assert.deepEqual(stops,[])
+     assert.equal(timer.nextAt,12000);assert.equal(running.lastFire,11000)
+     assert.equal(running.ticker.interval,1000);assert.equal(running.ticker.action,'replacement');assert(running.ticker.isCurrent())
+     await advance(749);assert.equal(calls.length,1)
+     await advance(1);assert.deepEqual(calls[1],{action:'replacement',elapsed:1000,at:12000})
     })
-   await test('native tickers: stopAllTimers clears configs and other animation state', async () => {
-    const f=await tickerProbe(), {probe,scheduled,stops,calls,advance}=f
-    probe.reconcileTimers(tickerTree([ticker('one',1000,'oneTick'),ticker('two',1500,'twoTick')]))
-    probe.spinTimer=f.schedule(()=>assert.fail('spin survived cleanup'),16);probe.spinPeriod=1000
-     probe.motionTimer=f.schedule(()=>assert.fail('motion survived cleanup'),16)
-     probe.partsTimer=f.schedule(()=>assert.fail('parts survived cleanup'),16)
+    await test('actor tickers: stable handler never restarts under repeated reconciliation', async () => {
+     const {actor,scheduled,starts,stops,calls,advance}=await tickerProbe()
+     actor.tickers.reconcile(ticker())
+     const timer=scheduled.get('ticker:clock'), running=actor.tickers.running.get('clock'), config=running.ticker
+     for(let i=0;i<4;i++) {
+      await advance(200);actor.tickers.reconcile(ticker())
+      assert.equal(scheduled.get('ticker:clock'),timer);assert.equal(actor.tickers.running.get('clock'),running)
+      assert.equal(running.ticker,config);assert.equal(running.lastFire,10000);assert.equal(timer.nextAt,11000)
+     }
+     assert.deepEqual(starts,[timer]);assert.deepEqual(stops,[]);assert.equal(calls.length,0)
+     await advance(200);assert.deepEqual(calls,[{action:'old',elapsed:1000,at:11000}])
+    })
+    await test('actor tickers: interval change restarts with a fresh phase and action', async () => {
+     const {actor,scheduled,starts,stops,calls,advance}=await tickerProbe()
+     actor.tickers.reconcile(ticker())
+     const old=scheduled.get('ticker:clock'), config=actor.tickers.running.get('clock').ticker
+     await advance(400);actor.tickers.reconcile(ticker('clock',250,'faster'))
+     const timer=scheduled.get('ticker:clock'), running=actor.tickers.running.get('clock')
+     assert.notEqual(timer,old);assert.deepEqual(starts,[old,timer]);assert.deepEqual(stops,[old]);assert(!config.isCurrent())
+     assert.equal(running.ticker.interval,250);assert.equal(running.lastFire,10400)
+     assert.equal(running.ticker.action,'faster');assert.equal(timer.nextAt,10650)
+     old.callback();await advance(249);assert.equal(calls.length,0)
+     await advance(1);assert.deepEqual(calls,[{action:'faster',elapsed:250,at:10650}])
+    })
+    await test('actor tickers: removal, disable and stop cancel queued and late callbacks', async () => {
+      for(const remove of [actor=>actor.tickers.reconcile(null),actor=>actor.tickers.reconcile(tickerTree([])),
+       actor=>actor.tickers.reconcile(ticker('clock',1000,'old',false)),actor=>actor.tickers.stop()]) {
+      const {actor,scheduled,stops,calls,advance}=await tickerProbe()
+      actor.tickers.reconcile(ticker())
+      const timer=scheduled.get('ticker:clock'), config=actor.tickers.running.get('clock').ticker
+      await advance(400);timer.callback();remove(actor)
+      assert.equal(actor.tickers.running.size,0);assert.equal(scheduled.size,0);assert.deepEqual(stops,[timer]);assert(!config.isCurrent())
+      timer.callback();await advance(2000);assert.deepEqual(calls,[])
+      actor.tickers.stop();assert.deepEqual(stops,[timer])
+     }
+    })
+    await test('actor tickers: readding an id starts a fresh phase and action', async () => {
+     const {actor,scheduled,starts,stops,calls,advance}=await tickerProbe()
+     actor.tickers.reconcile(ticker())
+     const old=scheduled.get('ticker:clock')
+     await advance(400);actor.tickers.reconcile(tickerTree([]));assert.equal(actor.tickers.running.size,0)
+     await advance(300);actor.tickers.reconcile(ticker('clock',1000,'readded'))
+     const timer=scheduled.get('ticker:clock'), running=actor.tickers.running.get('clock')
+     assert.notEqual(timer,old);assert.deepEqual(starts,[old,timer]);assert.deepEqual(stops,[old])
+     assert.equal(running.lastFire,10700);assert.equal(timer.nextAt,11700);assert.equal(running.ticker.action,'readded')
+     old.callback();await advance(999);assert.equal(calls.length,0)
+     await advance(1);assert.deepEqual(calls,[{action:'readded',elapsed:1000,at:11700}])
+    })
+    await test('actor tickers: collection scopes nested tickers and rejects inactive or invalid ones', async () => {
+     const {actor,scheduled,calls,advance}=await tickerProbe()
+     const screen=(screenId,action)=>Object.assign(new U.VeraUiNode(),{kind:'screen',screenId,children:[ticker('nested',100,action)]})
+     actor.tickers.reconcile(tickerTree([tickerTree([screen('a','first'),screen('b','second')]),ticker('disabled',100,'disabled',false),
+      ticker('zero',0),ticker('negative',-1),ticker('nan',NaN),ticker('infinite',Infinity),ticker('',100),ticker('noAction',100,'')]))
+     assert.deepEqual([...actor.tickers.running.keys()],[JSON.stringify(['a','nested']),JSON.stringify(['b','nested'])]);assert.equal(scheduled.size,2)
+     await advance(100);assert.deepEqual(calls,[{action:'first',elapsed:100,at:10100},{action:'second',elapsed:100,at:10100}])
+    })
+    await test('actor tickers: minimum interval, deferred coalescing and rounded elapsed time', async () => {
+     const {actor,scheduled,calls,elapse,settleTicker}=await tickerProbe()
+     actor.tickers.reconcile(ticker('direct',1,'fast'))
+     const timer=scheduled.get('ticker:direct'), running=actor.tickers.running.get('direct')
+     assert.equal(running.ticker.interval,16);assert.equal(timer.interval,16)
+     elapse(19.6);timer.callback();elapse(20);timer.callback()
+     assert.deepEqual(calls,[],'the interval callback must not deliver inline')
+      assert.equal(running.lastFire,10000);assert(Math.abs(actor.env.now()-running.lastFire-39.6)<1e-9)
+      await settleTicker();assert.deepEqual(calls,[{action:'fast',elapsed:40,at:10039.6}])
+      assert.equal(running.lastFire,actor.env.now());assert.equal(running.lastFire,10039.6)
+     elapse(19.6);timer.callback();await settleTicker();assert.equal(calls.length,2);assert.equal(calls[1].elapsed,20)
+    })
+    await test('native tickers: background and transition gates preserve the elapsed gap', async () => {
+     const f=await tickerGateProbe(1000,10000), {probe,running,fireTicker}=f
+     const record=f.runtime.registry.get(probe.handle.appId)
+     f.elapse(1000);await fireTicker();assert.equal(f.calls.length,1)
+     probe.appForeground=false;probe.onForegroundChanged()
+     for(let i=0;i<5;i++) { f.elapse(1000);await fireTicker() }
+     assert.equal(f.calls.length,1,'nothing runs while the app is away');assert.equal(running.lastFire,11000)
+     probe.appForeground=true;probe.onForegroundChanged();f.elapse(1000);await fireTicker()
+     assert.equal(f.calls.length,2);assert.equal(f.calls[1].value,6000,'the first tick back counts the time away')
+     const wasTransitioning=record.transitioning
+     record.transitioning=true
+     try { f.elapse(30);await fireTicker() } finally { record.transitioning=wasTransitioning }
+     assert.equal(f.calls.length,2);assert.equal(running.lastFire,17000)
+     f.elapse(10);await fireTicker()
+     assert.deepEqual(f.calls[2],{action:'tick',value:40,at:17040});assert.equal(probe.inFlight,null)
+    })
+    await test('actor tickers: host disposal stops all scheduled tickers', async () => {
+     const {actor,scheduled,stops,calls,dispose}=await tickerProbe()
+     actor.tickers.reconcile(tickerTree([ticker('one',1000,'oneTick'),ticker('two',1500,'twoTick')]))
+     const timers=[...scheduled.values()], configs=[...actor.tickers.running.values()].map(running=>running.ticker)
+     await dispose()
+     assert.equal(actor.tickers.running.size,0);assert.equal(scheduled.size,0);assert.deepEqual(stops,timers)
+     for(const config of configs)assert(!config.isCurrent())
+     for(const timer of timers)timer.callback()
+     assert.deepEqual(calls,[])
+    })
+    await test('native animation: stopAllTimers clears spin, motion, parts and surface state', async () => {
+     const stopped=[]
+     const {probe,intervals}=await fieldProbe(false,null,10000,{methods:['stopAllTimers'],mocks:{clearInterval(handle){stopped.push(handle);intervals.delete(handle)}}})
+     let surfaceStops=0
+     probe.stopSurfaceLoop=()=>{surfaceStops++}
+     for(const [index,name] of ['spinTimer','motionTimer','partsTimer'].entries()) {
+      probe[name]=index+1;intervals.set(index+1,{callback:()=>assert.fail(name+' survived cleanup'),interval:16})
+     }
+     probe.spinPeriod=1000
      for(const name of ['motionTriggers','poseAnims'])probe[name].set('fixture',{})
-     probe.stopAllTimers();assertNoTickers(probe);assert.equal(scheduled.size,0);assert.equal(stops.length,5)
-     assert.equal(probe.spinTimer,-1);assert.equal(probe.spinPeriod,0);assert.equal(probe.motionTimer,-1);assert.equal(probe.partsTimer,-1);assert.equal(f.surfaceStops(),1)
+     probe.stopAllTimers();assert.equal(intervals.size,0);assert.deepEqual(stopped,[1,2,3])
+     assert.equal(probe.spinTimer,-1);assert.equal(probe.spinPeriod,0);assert.equal(probe.motionTimer,-1);assert.equal(probe.partsTimer,-1);assert.equal(surfaceStops,1)
      for(const name of ['motionTriggers','poseAnims'])assert.equal(probe[name].size,0,name)
-          await advance(3000);assert.equal(calls.length,0)
-     probe.stopAllTimers();assertNoTickers(probe);assert.equal(stops.length,5);assert.equal(f.surfaceStops(),2)
-   })
+     probe.stopAllTimers();assert.deepEqual(stopped,[1,2,3]);assert.equal(surfaceStops,2)
+    })
   await test('native declarations match all thirteen C++ exports and local package wiring', async () => {
    const root=path.resolve(sourceRoot,'../../../..'), nativeDir=path.join(root,'entry/src/main/cpp/types/libllama')
    const cpp=fs.readFileSync(path.join(root,'entry/src/main/cpp/napi_llama.cpp'),'utf8')

@@ -131,11 +131,30 @@ function load(file) {
     if (name.startsWith('.')) return load(path.resolve(path.dirname(file), name + '.ets'))
     throw Error('Unsupported dependency: ' + name + ' from ' + file)
   }
-  new Function('require', 'module', 'exports', compiled.outputText)(importer, module, module.exports)
+  if (file === path.join(root, 'runtime/shared/ActorEnv.ets')) {
+    new Function('require', 'module', 'exports', 'setInterval', 'clearInterval', compiled.outputText)(
+      importer, module, module.exports, startActorInterval, stopActorInterval)
+  } else {
+    new Function('require', 'module', 'exports', compiled.outputText)(importer, module, module.exports)
+  }
   return module.exports
+}
+const actorIntervals = new Map()
+function startActorInterval(callback, interval) {
+  const id = ++nextTimer
+  actorIntervals.set(id, { callback, interval })
+  return id
+}
+function stopActorInterval(id) { actorIntervals.delete(id) }
+function actorTimer(actor, key) {
+  const timer = actorIntervals.get(actor.env.timers.get(key))
+  assert(timer, 'AppActor did not schedule ' + key)
+  return timer
 }
 const vera = name => load(path.join(root, 'vera', name + '.ets'))
 const { InProcessHost } = load(path.join(root, 'runtime/InProcessHost.ets'))
+const { MailboxEntry } = load(path.join(root, 'runtime/HostRecords.ets'))
+const { StageTrace } = load(path.join(root, 'runtime/trace/StageTrace.ets'))
 const { makeRevisionedFrame, makeRevisionedEffect, sameHostPublication, makeStateSnapshot } = load(path.join(root, 'runtime/HostPublication.ets'))
 const { widgetBackground } = load(path.join(root, 'runtime/WidgetBackground.ets'))
 const { compileVeraSource } = vera('VeraCompiler')
@@ -308,6 +327,13 @@ function compile(source) {
 }
 const programs = {
   basic: compile(fixture()),
+  clocks: compile(fixture().replace('return ui.Text("body", "n=" + ui.numberToString(state.n));', `
+    return ui.Column("default", [ui.Text("body", "n=" + ui.numberToString(state.n)),
+      ui.Ticker("default", "clock", 16, true, "add"),
+      ui.Ticker("default", "blocked-at-admission", 16, true, "add")]);`)),
+  slowClock: compile(fixture().replace('return ui.Text("body", "n=" + ui.numberToString(state.n));', `
+    return ui.Column("default", [ui.Text("body", "n=" + ui.numberToString(state.n)),
+      ui.Ticker("default", "clock", 1000, state.calls === 0, "add")]);`)),
   world: compile(worldFixture()),
   worldRefreshed: compile(worldFixture({ refresh: 'state.n = state.n + 1;' })),
   worldTrap: compile(worldFixture({ build: 'buildTrap' })),
@@ -354,7 +380,7 @@ function host(factory = null, stateSaved) {
 }
 function probe() {
   const p = { frames: [], snapshots: [], effects: [], errors: [], saved: [], handles: [], writable: 0, flushes: 0,
-    frameHook: null, errorHook: null, effectHook: null, writableHook: null }
+    frameHook: null, errorHook: null, effectHook: null, writableHook: null, tickerDueHook: null }
   const invoke = (hook, ...args) => {
     if (!p[hook]) return
     try { p[hook](...args) } catch (error) { callbackErrors.push(error) }
@@ -397,6 +423,7 @@ function probe() {
       invoke('effectHook', effect)
     },
     onActorHandle(handle) { p.handles.push(handle) },
+    onTickerDue(due) { invoke('tickerDueHook', due) },
     flushPendingInputFor() { p.flushes++ },
     onMailboxWritable() {
       p.writable++
@@ -485,7 +512,53 @@ function input(handle, action = 'add', value = 0, extra = {}) {
     payload: payload('NUMBER', value), persist: false, draws: [], ...extra }
 }
 const post = (h, handle, action = 'add', value = 0, extra = {}) => h.postInput(handle, input(handle, action, value, extra))
-const tick = (tickerId, elapsed, action = 'add') => ({ tickerId, action, elapsed })
+function syntheticFiring(ticker, firedAt, elapsed) {
+  return { ticker, firedAt, hot: ticker.interval < 500, peekElapsed: () => elapsed, takeElapsed() {
+    const taken = elapsed
+    elapsed = 0
+    return taken
+  } }
+}
+function hotTick(h, handle, tickerId, elapsed) {
+  const lease = h.liveLease(handle)
+  if (lease === null) return h.rejected(handle)
+  const record = lease.record
+  const queued = record.mailbox.filter(entry => entry.kind === 'HOT_TICK' && entry.key === tickerId)
+  const prior = queued.find(entry => entry.lease === lease && entry.segment === record.segment)
+  const ticker = prior?.ticker ?? queued[0]?.ticker ?? { tickerId, action: 'add', interval: 16, isCurrent: () => true }
+  const entry = new MailboxEntry('HOT_TICK', lease)
+  entry.key = tickerId
+  entry.coalescing = true
+  entry.ticker = ticker
+  entry.tickerFiring = syntheticFiring(ticker, now, (prior?.tickerFiring.peekElapsed() ?? 0) + elapsed)
+  return h.admit(record, entry, false)
+}
+function orderedTick(h, handle, tickerId, elapsed, action = 'add') {
+  const requestId = 'fixture:' + tickerId
+  const lease = h.liveLease(handle)
+  if (lease === null) return h.completeTickerFlush(handle, requestId)
+  const { flushes } = lease.record.actor.tickers
+  assert(!flushes.has(tickerId))
+  const ticker = { tickerId, action, interval: 1000, isCurrent: () => true }
+  flushes.set(tickerId, { requestId, firing: syntheticFiring(ticker, now, elapsed), deadline: Infinity, admitted: false })
+  const result = h.completeTickerFlush(handle, requestId)
+  if (result.status !== 'ACCEPTED') flushes.delete(tickerId)
+  return result
+}
+async function captureTickerDeliveries(run) {
+  const deliveries = []
+  StageTrace.configure(true, ({ event, attributes }) => {
+    if (event === 'TICK_DELIVERED') deliveries.push(attributes)
+  })
+  try {
+    await run()
+    return deliveries
+  } finally {
+    StageTrace.configure(false)
+  }
+}
+const tickDelivery = (tickerId, kind, action = 'add') => ({ tickerId: StageTrace.digest(tickerId), action, class: kind })
+const editsState = (pending, uncommitted = false) => ({ pending, uncommitted })
 const draw = (nodeId = 1, entry = 'draw', surfaceRevision = 1) => ({ nodeId, entry, surfaceRevision })
 const surface = (elapsed = 16, actions = ['frameA'], draws = [draw()]) => ({ elapsed, actions, draws })
 const markedSurface = (loopStartedAt, ...args) => ({ ...surface(...args), loopStartedAt })
@@ -568,7 +641,7 @@ test('preview ignores nonempty persistence key and seed, rejects every live prod
   assert.equal(latest(p).view.text, 'n=1')
   assert.equal(ioCount(), 0)
   assert.equal(p.snapshots.length + p.effects.length + p.saved.length, 0)
-  for (const result of [post(h, a), h.postTick(a, tick('t', 3), false), h.postTick(a, tick('t', 3), true),
+  for (const result of [post(h, a), hotTick(h, a, 't', 3), orderedTick(h, a, 't', 3),
     h.postSurfaceFrame(a, surface()), h.postRefresh(a, 'APP'), h.postEffectResult(a, 1, 'ok')]) rejected(result)
   accepted(h.requestDraw(a, [draw()]))
   await rejects(h.requestSnapshot(a), 'INVALID_HANDLE')
@@ -786,7 +859,7 @@ for (const saved of [false, true]) {
       assert.equal(p.frames.length, before)
       const state = await snapshot(h, a)
       assert.equal(state.n, saved && order === 'replace-first' ? 74 : 8)
-      accepted(h.postTick(a, tick('t', 2), true))
+      accepted(orderedTick(h, a, 't', 2))
       accepted(h.postSurfaceFrame(a, surface(3)))
       accepted(post(h, a, 'add', 1, { persist: true }))
       await finish(h.whenIdle())
@@ -811,7 +884,7 @@ test('mode transitions stop live admission and retain generated identity only wi
   assert.equal(sameMode.appId, old.appId)
   const preview = await finish(h.promote(sameMode, 'PREVIEW', ''))
   assert(preview.appId.startsWith('preview:'))
-  rejected(h.postTick(preview, tick('t', 1), false))
+  rejected(hotTick(h, preview, 't', 1))
   rejected(h.postSurfaceFrame(preview, surface()))
   const live = await finish(h.promote(preview, 'LIVE_EPHEMERAL', ''))
   assert(live.appId.startsWith('live:'))
@@ -821,43 +894,61 @@ test('mode transitions stop live admission and retain generated identity only wi
 
 test('serialized replacement discards pending old-generation fields, ticks, draws and snapshot barriers', async () => {
   const h = host(), p = probe(), a = await acquire(h, p)
-  let replacement, staleSnapshot
-  await queued(h, a, p, () => {
-    replacement = watch(h.replaceProgram(a, programs.newer, options()))
-    accepted(post(h, a, 'add', 100, { kind: 'FIELD' }))
-    accepted(h.postTick(a, tick('t', 100), false))
-    accepted(h.requestDraw(a, [draw()]))
-    staleSnapshot = watch(h.requestSnapshot(a))
+  let b, staleSnapshot
+  const deliveries = await captureTickerDeliveries(async () => {
+    let replacement
+    await queued(h, a, p, () => {
+      replacement = watch(h.replaceProgram(a, programs.newer, options()))
+      accepted(post(h, a, 'add', 100, { kind: 'FIELD' }))
+      accepted(hotTick(h, a, 't', 100))
+      accepted(h.requestDraw(a, [draw()]))
+      staleSnapshot = watch(h.requestSnapshot(a))
+    })
+    b = await finish(replacement)
+    await rejects(staleSnapshot, 'INVALID_HANDLE')
+    await finish(h.whenIdle())
   })
-  const b = await finish(replacement)
-  await rejects(staleSnapshot, 'INVALID_HANDLE')
+  assert.deepEqual(deliveries, [])
   assert.equal((await snapshot(h, b)).n, 5)
   assert.equal((await snapshot(h, b)).calls, 0)
 })
 
-test('release waits for queued and coalesced work, then one final save; closing calls share promise', async () => {
+test('release drains queued draws, cancels remaining ticks and saves once; closing calls share promise', async () => {
   const h = host(), p = probe(), a = await acquire(h, p, programs.basic, persistent())
+  const lease = h.liveLease(a)
   let first, second, releasedState, closingSnapshot
-  await queued(h, a, p, () => {
-    accepted(post(h, a, 'add', 2))
-    accepted(h.postTick(a, tick('t', 3), false))
-    coalesced(h.postTick(a, tick('t', 4), false))
-    accepted(h.requestDraw(a, [draw(1)]))
-    accepted(h.requestDraw(a, [draw(2)]))
-    coalesced(h.requestDraw(a, [draw(1, 'drawOther'), draw(2, 'drawOther')]))
-    first = h.release(a, { saveState: true })
-    second = h.release(a, { saveState: false })
-    assert.strictEqual(first, second)
-    releasedState = watch(first)
-    assert.equal(releasedState.done, false)
-    rejected(post(h, a, 'add', 100))
-    closingSnapshot = watch(h.requestSnapshot(a))
+  const deliveries = await captureTickerDeliveries(async () => {
+    await queued(h, a, p, () => {
+      accepted(post(h, a, 'add', 2))
+      accepted(hotTick(h, a, 't', 3))
+      coalesced(hotTick(h, a, 't', 4))
+      accepted(h.requestDraw(a, [draw(1)]))
+      accepted(h.requestDraw(a, [draw(2)]))
+      coalesced(h.requestDraw(a, [draw(1, 'drawOther'), draw(2, 'drawOther')]))
+      accepted(hotTick(h, a, 'late-fast', 100))
+      accepted(orderedTick(h, a, 'late-slow', 100))
+      p.frameHook = frame => {
+        if (frame.view?.text !== 'n=10') return
+        p.frameHook = null
+        first = h.release(a, { saveState: true })
+        second = h.release(a, { saveState: false })
+        assert.strictEqual(first, second)
+        releasedState = watch(first)
+        assert.equal(releasedState.done, false)
+        rejected(post(h, a, 'add', 100))
+        closingSnapshot = watch(h.requestSnapshot(a))
+      }
+    })
+    await until(() => releasedState !== undefined)
+    await finish(releasedState)
+    await finish(h.whenIdle())
   })
-  await finish(releasedState)
+  assert.deepEqual(deliveries, [tickDelivery('t', 'fast')])
+  assert.equal(lease.pending, 0)
   await rejects(closingSnapshot, 'INVALID_HANDLE')
+  assert.deepEqual(p.frames.flatMap(frame => frame.gfx).map(item => [item.nodeId, item.ops[0].x]), [[1, 1010], [2, 1010]])
   const saves = records.filter(record => record.type === 'save')
-  assert.equal(saves.length, 2)
-  assert.equal(stateOf(JSON.stringify(saves[saves.length - 1].payload.value)).n, 10)
+  assert.deepEqual(saves.map(record => stateOf(JSON.stringify(record.payload.value)).n), [1, 10])
   assert.equal(p.saved.length, 2)
   assert.equal(count('task-submit'), count('task-result'))
   assert(records.findLastIndex(record => record.type === 'frame') < records.findLastIndex(record => record.type === 'save'))
@@ -1142,7 +1233,7 @@ test('240 noncritical plus 16 critical slots, full coalescing, writable ordered 
   }
   await queued(h, a, p, () => {
     for (let i = 0; i < 239; i++) accepted(post(h, a, 'add', 1))
-    accepted(h.postTick(a, tick('fast', 2), false))
+    accepted(hotTick(h, a, 'fast', 2))
     pressure(post(h, a, 'add', 900))
     for (let i = 0; i < 16; i++) {
       const result = h.postRefresh(a, 'APP')
@@ -1172,9 +1263,13 @@ test('eligible coalescing updates succeed at capacity but distinct keys get back
   let barrier
   await queued(h, a, p, () => {
     for (let i = 0; i < 239; i++) accepted(post(h, a, 'add', 1))
-    accepted(h.postTick(a, tick('t', 2), false))
-    coalesced(h.postTick(a, tick('t', 3), false))
-    pressure(h.postTick(a, tick('other', 100), false))
+    const lease = h.liveLease(a)
+    const pending = lease.pending
+    accepted(hotTick(h, a, 't', 2))
+    coalesced(hotTick(h, a, 't', 3))
+    pressure(hotTick(h, a, 'other', 100))
+    assert.equal(lease.pending, pending + 1)
+    assert.equal(lease.record.noncriticalSlots, 240)
     pressure(h.requestView(a))
     barrier = watch(h.requestSnapshot(a))
   })
@@ -1208,20 +1303,69 @@ test('input, slow tick, effect result share monotonic seq; fast ticks, refresh a
   const id = p.effects[0].effectId
   p.reset()
   const seqs = []
-  await queued(h, a, p, () => {
-    seqs.push(accepted(post(h, a, 'add', 2)))
-    seqs.push(accepted(h.postTick(a, tick('slow', 3), true)))
-    seqs.push(accepted(post(h, a, 'add', 4, { kind: 'FIELD' })))
-    seqs.push(accepted(h.postEffectResult(a, id, 'ok')))
-    assert.equal(accepted(h.postTick(a, tick('fast', 5), false)), undefined)
-    assert.equal(accepted(h.postRefresh(a, 'APP')), undefined)
-    assert.equal(accepted(h.requestDraw(a, [draw()])), undefined)
+  const deliveries = await captureTickerDeliveries(async () => {
+    await queued(h, a, p, () => {
+      seqs.push(accepted(post(h, a, 'add', 2)))
+      seqs.push(accepted(orderedTick(h, a, 'slow', 3)))
+      seqs.push(accepted(post(h, a, 'add', 4, { kind: 'FIELD' })))
+      seqs.push(accepted(h.postEffectResult(a, id, 'ok')))
+      assert.equal(accepted(hotTick(h, a, 'fast', 5)), undefined)
+      assert.equal(accepted(h.postRefresh(a, 'APP')), undefined)
+      assert.equal(accepted(h.requestDraw(a, [draw()])), undefined)
+    })
+    await finish(h.whenIdle())
   })
+  assert.deepEqual(deliveries, [tickDelivery('slow', 'slow'), tickDelivery('fast', 'fast')])
   assert.deepEqual(seqs, [2, 3, 4, 5])
   assert.deepEqual((await snapshot(h, a)).marks, [0, 2, 3, 4, 2, 5])
   assert.deepEqual(p.frames.map(frame => frame.appliedSeq), [1, 2, 3, 4, 5, 5, 5, 5])
   assert.deepEqual(p.frames.map(frame => frame.frameSeq), p.frames.map((_, i) => i + 3))
   assert(p.frames.slice(1, 6).every(frame => frame.reveal))
+})
+
+test('a canceled slow ticker flush cannot deliver or complete again', async () => {
+  const h = host(), p = probe(), a = await acquire(h, p, programs.slowClock, persistent())
+  const b = await finish(h.acquire(a.appId, programs.slowClock, persistent(), p.subscriber))
+  const { actor } = h.liveLease(a).record
+  const clock = actorTimer(actor, 'ticker:clock')
+  assert.equal(clock.interval, 1000)
+  let due, wrongLease, tick, retry, input
+  p.tickerDueHook = event => {
+    assert.equal(due, undefined, 'a stale callback cannot issue a second flush')
+    due = event
+    const flushTimer = actor.env.timers.get('flush:' + event.tickRequestId)
+    assert(actorIntervals.has(flushTimer))
+    wrongLease = h.completeTickerFlush(b, event.tickRequestId)
+    assert(actorIntervals.has(flushTimer), 'a non-owner cannot clear the flush timeout')
+    tick = h.completeTickerFlush(a, event.tickRequestId)
+    assert(!actorIntervals.has(flushTimer), 'admission clears the flush timeout')
+    actor.tickers.stop()
+    retry = h.completeTickerFlush(a, event.tickRequestId)
+    input = post(h, a, 'add', 2)
+  }
+  const deliveries = await captureTickerDeliveries(async () => {
+    advance(clock.interval)
+    clock.callback()
+    await finish(h.whenIdle())
+    clock.callback()
+    await finish(h.whenIdle())
+  })
+  assert.equal(due?.tickerId, 'clock')
+  assert.equal(due.elapsed, 1000)
+  rejected(wrongLease)
+  assert.equal(accepted(tick), 1)
+  const inputSeq = accepted(input)
+  assert.equal(inputSeq, 2)
+  assert.deepEqual(retry, { status: 'REJECTED', reason: 'STALE_TICK_REQUEST' })
+  assert.deepEqual(deliveries, [])
+  assert.equal(actor.tickers.flushes.size, 0)
+  assert.equal(actor.tickers.running.size, 0)
+  assert.equal(actor.env.timers.size, 0)
+  assert.equal(actorIntervals.size, 0)
+  assert.equal(h.liveLease(a).pending, 0)
+  assert.equal(h.liveLease(b).pending, 0)
+  assert.deepEqual((await snapshot(h, a)).marks, [2])
+  assert.equal(latest(p).appliedSeq, inputSeq)
 })
 
 test('critical APP_RESUME preserves external Form update and fences later old-generation input', async () => {
@@ -1367,15 +1511,15 @@ test('8ms budget yields with setTimeout zero and different actors drain fairly',
 test('fast tick elapsed sums only by ticker ID; same action on independent tickers executes separately', async () => {
   const h = host(), p = probe(), a = await acquire(h, p)
   await queued(h, a, p, () => {
-    accepted(h.postTick(a, tick('A', 2), false))
-    accepted(h.postTick(a, tick('B', 7), false))
-    coalesced(h.postTick(a, tick('A', 3), false))
+    accepted(hotTick(h, a, 'A', 2))
+    accepted(hotTick(h, a, 'B', 7))
+    coalesced(hotTick(h, a, 'A', 3))
   })
   assert.deepEqual((await snapshot(h, a)).marks, [5, 7])
   assert.equal((await snapshot(h, a)).calls, 2)
   const before = (await snapshot(h, a)).calls
-  accepted(h.postTick(a, tick('A', 1), false))
-  accepted(h.postTick(a, tick('A', 1), false))
+  accepted(hotTick(h, a, 'A', 1))
+  accepted(hotTick(h, a, 'A', 1))
   assert.equal((await snapshot(h, a)).calls, before + 2)
 })
 
@@ -1384,28 +1528,64 @@ test('coalescing is lease-scoped even when ticker, view and draw keys match', as
   const b = await acquire(h, p, programs.basic, persistent(), a.appId)
   p.reset()
   await queued(h, a, p, () => {
-    accepted(h.postTick(a, tick('same', 2), false))
-    accepted(h.postTick(b, tick('same', 3), false))
-    coalesced(h.postTick(a, tick('same', 4), false))
+    accepted(hotTick(h, a, 'same', 2))
+    accepted(hotTick(h, b, 'same', 3))
+    coalesced(hotTick(h, a, 'same', 4))
     accepted(h.requestView(a))
     accepted(h.requestView(b))
     accepted(h.requestDraw(a, [draw()]))
     accepted(h.requestDraw(b, [draw()]))
   })
-  assert.deepEqual((await snapshot(h, b)).marks, [6, 3])
-  assert.equal(p.frames.length, 7)
+  assert.deepEqual((await snapshot(h, b)).marks, [6])
+  assert.equal(p.frames.length, 6)
+})
+
+test('actor ticker edit gate blocks admission and queued delivery without consuming elapsed time', async () => {
+  const h = host(), p = probe(), a = await acquire(h, p, programs.clocks, persistent())
+  const b = await finish(h.acquire(a.appId, programs.clocks, persistent(), p.subscriber))
+  const owner = h.liveLease(a), { record } = owner
+  const { actor } = record
+  const clock = actorTimer(actor, 'ticker:clock')
+  const blocked = actorTimer(actor, 'ticker:blocked-at-admission')
+  const running = actor.tickers.running.get('clock'), { lastFire } = running
+  advance(100)
+  const gated = await captureTickerDeliveries(async () => {
+    await queued(h, a, p, () => {
+      clock.callback()
+      h.notifyEdits(a, editsState(true, true))
+      h.notifyEdits(b, editsState(false))
+      blocked.callback()
+      assert.deepEqual(record.mailbox.map(entry => entry.key), ['clock'])
+      assert.equal(record.mailbox[0].lease, owner)
+      assert.equal(record.mailbox[0].tickerFiring?.ticker, running.ticker)
+    })
+    await finish(h.whenIdle())
+  })
+  assert.deepEqual(gated, [])
+  assert.deepEqual((await snapshot(h, a)).marks, [])
+  assert.equal(running.lastFire, lastFire)
+
+  const resumed = await captureTickerDeliveries(async () => {
+    h.notifyEdits(a, editsState(true))
+    advance(3)
+    clock.callback()
+    await finish(h.whenIdle())
+  })
+  assert.deepEqual(resumed, [tickDelivery('clock', 'fast')])
+  assert.deepEqual((await snapshot(h, a)).marks, [103])
+  assert.equal(running.lastFire, now)
 })
 
 test('event type is part of coalescing key and requestView itself coalesces', async () => {
   const h = host(), p = probe(), a = await acquire(h, p)
   p.reset()
   await queued(h, a, p, () => {
-    accepted(h.postTick(a, tick('view', 2), false))
+    accepted(hotTick(h, a, 'view', 2))
     accepted(h.requestView(a))
     coalesced(h.requestView(a))
-    accepted(h.postTick(a, tick('surface', 3), false))
+    accepted(hotTick(h, a, 'surface', 3))
     accepted(h.postSurfaceFrame(a, surface(4)))
-    accepted(h.postTick(a, tick('empty', 5), false))
+    accepted(hotTick(h, a, 'empty', 5))
     accepted(h.requestDraw(a, []))
   })
   assert.deepEqual((await snapshot(h, a)).marks, [2, 3, 4, 5])
@@ -1417,38 +1597,45 @@ for (const boundary of ['input', 'slow-tick', 'resume', 'snapshot']) {
     const h = host(), p = probe(), a = await acquire(h, p)
     let barrier
     await queued(h, a, p, () => {
-      accepted(h.postTick(a, tick('A', 2), false))
-      coalesced(h.postTick(a, tick('A', 3), false))
+      accepted(hotTick(h, a, 'A', 2))
+      coalesced(hotTick(h, a, 'A', 3))
       if (boundary === 'input') accepted(post(h, a, 'add', 7))
-      if (boundary === 'slow-tick') accepted(h.postTick(a, tick('A', 7), true))
+      if (boundary === 'slow-tick') accepted(orderedTick(h, a, 'A', 7))
       if (boundary === 'resume') accepted(h.postRefresh(a, 'APP'))
       if (boundary === 'snapshot') barrier = watch(h.requestSnapshot(a))
-      accepted(h.postTick(a, tick('A', 11), false))
+      accepted(hotTick(h, a, 'A', 11))
     })
     assert.deepEqual((await snapshot(h, a)).marks, boundary === 'input' || boundary === 'slow-tick' ? [5, 7, 11] : [5, 11])
     if (barrier) assert.deepEqual(stateOf(await finish(barrier)).marks, [5])
   })
 }
 
-test('surface coalescing caps elapsed at 100 and uses latest ordered actions and draw set', async () => {
-  const h = host(), p = probe(), a = await acquire(h, p)
-  await queued(h, a, p, () => {
-    accepted(h.postSurfaceFrame(a, surface(60, ['frameA'], [draw(1)])))
-    const frame = surface(70, ['frameB', 'frameA'], [draw(2, 'drawOther', 8)])
-    coalesced(h.postSurfaceFrame(a, frame))
-    frame.draws[0].surfaceRevision = 99
-    frame.draws[0].nodeId = 99
-    frame.draws[0].entry = 'drawTrap'
-    frame.draws.length = 0
-  })
-  const state = await snapshot(h, a)
-  assert.deepEqual(state.marks, [-100, 100])
-  assert.equal(state.n, 301)
-  const frame = latest(p)
-  assert.deepEqual(frame.gfx.map(item => [item.nodeId, item.surfaceRevision]), [[2, 8]])
-  assert.equal(frame.gfx[0].ops[0].x, 1301)
-  assert.equal(frame.view, null)
-  assert.equal(frame.timing.length, 3)
+test('surface coalescing retains the resume flag, caps elapsed and uses latest ordered actions and draw set', async () => {
+  for (const [first, second, elapsed] of [
+    [{ elapsed: 60 }, { elapsed: 20 }, 100],
+    [{ elapsed: 920, resumeFrame: true }, { elapsed: 60, resumeFrame: false }, 1000],
+    [{ elapsed: 400, resumeFrame: false }, { elapsed: 500, resumeFrame: true }, 670]
+  ]) {
+    const h = host(), p = probe(), a = await acquire(h, p)
+    await queued(h, a, p, () => {
+      accepted(h.postSurfaceFrame(a, { ...surface(), ...first }))
+      coalesced(h.postSurfaceFrame(a, { ...surface(), ...second }))
+      const frame = surface(70, ['frameB', 'frameA'], [draw(2, 'drawOther', 8)])
+      coalesced(h.postSurfaceFrame(a, frame))
+      frame.draws[0].surfaceRevision = 99
+      frame.draws[0].nodeId = 99
+      frame.draws[0].entry = 'drawTrap'
+      frame.draws.length = 0
+    })
+    const state = await snapshot(h, a)
+    assert.deepEqual(state.marks, [-elapsed, elapsed])
+    assert.equal(state.n, 1 + 3 * elapsed)
+    const frame = latest(p)
+    assert.deepEqual(frame.gfx.map(item => [item.nodeId, item.surfaceRevision]), [[2, 8]])
+    assert.equal(frame.gfx[0].ops[0].x, 1000 + state.n)
+    assert.equal(frame.view, null)
+    assert.equal(frame.timing.length, 3)
+  }
 })
 
 test('pointer move keeps latest payload/draws; down/up ordered barriers prevent merging', async () => {
@@ -1519,22 +1706,31 @@ test('snapshot captures exact barrier position including critical result and exc
 for (const kind of ['handler', 'frame', 'move', 'draw']) {
   test(kind + ' trap discards queued ticks/surface frames, effects of failed call, and completes release accounting', async () => {
     const h = host(), p = probe(), a = await acquire(h, p)
-    let release, seq
+    const record = h.liveLease(a).record
+    let release, seq, queuedAfterTrap
     p.reset()
-    await queued(h, a, p, () => {
-      if (kind === 'handler') seq = accepted(post(h, a, 'fail', 2))
-      if (kind === 'frame') accepted(h.postSurfaceFrame(a, surface(2, ['fail'], [draw()])))
-      if (kind === 'move') accepted(post(h, a, 'pointerFail', 0, { kind: 'SURFACE_MOVE', payload: payload('POINTER', 0, { x: 2 }), draws: [draw()] }))
-      if (kind === 'draw') accepted(h.requestDraw(a, [draw(1, 'drawTrap')]))
-      accepted(h.postTick(a, tick('fast', 100), false))
-      coalesced(h.postTick(a, tick('fast', 100), false))
-      accepted(h.postTick(a, tick('slow', 100), true))
-      accepted(h.postSurfaceFrame(a, surface(100)))
-      if (kind !== 'frame') coalesced(h.postSurfaceFrame(a, surface(100)))
-      accepted(post(h, a, 'add', 3))
+    p.errorHook = () => {
+      queuedAfterTrap = record.mailbox.map(entry => entry.kind)
       release = watch(h.release(a))
+    }
+    const deliveries = await captureTickerDeliveries(async () => {
+      await queued(h, a, p, () => {
+        if (kind === 'handler') seq = accepted(post(h, a, 'fail', 2))
+        if (kind === 'frame') accepted(h.postSurfaceFrame(a, surface(2, ['fail'], [draw()])))
+        if (kind === 'move') accepted(post(h, a, 'pointerFail', 0, { kind: 'SURFACE_MOVE', payload: payload('POINTER', 0, { x: 2 }), draws: [draw()] }))
+        if (kind === 'draw') accepted(h.requestDraw(a, [draw(1, 'drawTrap')]))
+        accepted(hotTick(h, a, 'fast', 100))
+        coalesced(hotTick(h, a, 'fast', 100))
+        accepted(orderedTick(h, a, 'slow', 100))
+        accepted(h.postSurfaceFrame(a, surface(100)))
+        if (kind !== 'frame') coalesced(h.postSurfaceFrame(a, surface(100)))
+        accepted(post(h, a, 'add', 3))
+      })
+      await until(() => release !== undefined)
+      await finish(release)
     })
-    await finish(release)
+    assert.deepEqual(deliveries, [])
+    assert.deepEqual(queuedAfterTrap, ['INPUT'])
     assert.equal(p.effects.length, 0)
     const b = await acquire(h, p, programs.basic, options(), a.appId)
     const state = await snapshot(h, b)
@@ -1564,7 +1760,7 @@ test('view trap keeps prior frame, continues save/effects once and reports order
   assert.equal(p.effects.length, 1)
   assert.equal(p.effects[0].params[3], '3')
   assert.equal(stateOf(JSON.stringify(JSON.parse(disk.get(stateFile())).value)).calls, 1)
-  accepted(h.postTick(a, tick('slow', 3, 'recover'), true))
+  accepted(orderedTick(h, a, 'slow', 3, 'recover'))
   assert.equal((await snapshot(h, a)).calls, 2)
   assert.equal(latest(p).view.text, 'n=6')
 })
@@ -1573,32 +1769,36 @@ test('view trap does not discard queued ticks and field queue can release edits 
   const h = host(), p = probe(), a = await acquire(h, p, programs.basic, persistent())
   const errorSeqs = []
   let failedSeq
-  h.notifyEdits(a, true)
+  h.notifyEdits(a, editsState(true))
   p.errorHook = error => {
     errorSeqs.push(error.inputSeq)
     if (errorSeqs.length === 1) accepted(post(h, a, 'recover', 4, { kind: 'FIELD' }))
   }
   let completing = false
-  await queued(h, a, p, () => {
-    p.frameHook = frame => {
-      if (frame.view && frame.view.text === 'n=10') {
-        completing = true
-        h.notifyEdits(a, false)
+  const deliveries = await captureTickerDeliveries(async () => {
+    await queued(h, a, p, () => {
+      p.frameHook = frame => {
+        if (frame.view?.text === 'n=10') {
+          completing = true
+          h.notifyEdits(a, editsState(false))
+        }
       }
-    }
-    failedSeq = accepted(post(h, a, 'breakView', 2, { kind: 'FIELD' }))
-    accepted(h.postTick(a, tick('fast', 3), false))
+      failedSeq = accepted(post(h, a, 'breakView', 2, { kind: 'FIELD' }))
+      assert.equal(accepted(hotTick(h, a, 'fast', 3)), undefined)
+    })
+    await finish(h.whenIdle())
   })
-  await finish(h.whenIdle())
   p.frameHook = null
+  assert.deepEqual(deliveries, [tickDelivery('fast', 'fast')])
   assert.deepEqual(errorSeqs, [failedSeq, undefined])
   assert.equal(completing, true)
   assert.equal((await snapshot(h, a)).n, 10)
+  advance(5000)
   p.reset()
-  accepted(h.postSurfaceFrame(a, surface(1)))
+  accepted(h.postSurfaceFrame(a, surface(1, ['add'])))
   await finish(h.whenIdle())
   assert.equal(count('save'), 1)
-  assert.equal(p.snapshots.length, 1)
+  assert.deepEqual(p.snapshots.map(value => stateOf(value).n), [11])
   assert.equal(count('task-submit'), count('task-result'))
 })
 
@@ -1676,23 +1876,23 @@ test('notifyEdits is synchronous aggregate gate read at surface execution, not a
   p.reset()
   await queued(h, a, p, () => {
     accepted(h.postSurfaceFrame(a, surface(2, ['add'])))
-    h.notifyEdits(b, true)
+    h.notifyEdits(b, editsState(true))
     accepted(post(h, b, 'add', 3, { kind: 'FIELD' }))
   })
   await finish(h.whenIdle())
   assert.equal(count('save') + p.snapshots.length, 0)
-  h.notifyEdits(a, true)
-  h.notifyEdits(b, false)
+  h.notifyEdits(a, editsState(true))
+  h.notifyEdits(b, editsState(false))
   p.reset()
   accepted(h.postSurfaceFrame(a, surface(2, ['add'])))
   await finish(h.whenIdle())
   assert.equal(count('save') + p.snapshots.length, 0)
-  h.notifyEdits(a, false)
+  h.notifyEdits(a, editsState(false))
   p.reset()
   await queued(h, a, p, () => {
-    h.notifyEdits(b, true)
+    h.notifyEdits(b, editsState(true))
     accepted(h.postSurfaceFrame(a, surface(2, ['add'])))
-    h.notifyEdits(b, false)
+    h.notifyEdits(b, editsState(false))
   })
   await finish(h.whenIdle())
   assert.equal(count('save'), 1)
@@ -1993,9 +2193,7 @@ test('payload DTO kinds become real VM values, invalid event metadata is termina
     admission = h.postInput(a, event)
     event.action = 'fail'
     event.payload.num = 1000
-    const t = tick('t', 2)
-    accepted(h.postTick(a, t, false))
-    t.elapsed = 1000
+    accepted(hotTick(h, a, 't', 2))
   })
   accepted(admission)
   assert.equal((await snapshot(h, a)).n, 33)
@@ -2106,7 +2304,7 @@ test('frames and effects are detached plain DTOs and delivered frames never muta
     'onViewFrame(frame:UiFrame):void', 'onError(kind:string,message:string,inputSeq?:number):void',
     'onStateSnapshot(encoded:string,snapshot?:StateSnapshotEnvelope):void', 'onStateSaved(projectId:string):void',
     'onEffectRequest(effect:RevisionedEffectRequest):void', "onActorHandle?(handle:ActorHandle,reason?:'REPLACE'|'PROMOTE'):void",
-    'flushPendingInputFor(appId:string):void|Promise<void>', 'onMailboxWritable():void'
+    'flushPendingInputFor(appId:string):void|Promise<void>', 'onMailboxWritable():void', 'onTickerDue?(due:TickerDue):void'
   ])
   previous.view.text = 'subscriber edit'
   accepted(h.requestView(a))
@@ -2209,13 +2407,13 @@ test('dispose rejects pending acquire/snapshot/lifecycle, cancels yields, never 
   assert.equal(records.length, before)
   assert.equal(q.frames.length, 0)
   assert.equal(count('save'), 0)
-  for (const result of [post(h, a), h.postTick(a, tick('t', 1), false), h.postSurfaceFrame(a, surface()),
+  for (const result of [post(h, a), hotTick(h, a, 't', 1), h.postSurfaceFrame(a, surface()),
     h.postRefresh(a, 'APP'), h.requestView(a), h.requestDraw(a, [draw()]), h.postEffectResult(a, 1, 'ok')]) rejected(result)
   await rejects(h.requestSnapshot(a), 'INVALID_HANDLE')
   await rejects(h.acquire('', programs.basic, options(), p.subscriber), 'ACTOR_NOT_READY')
   await rejects(h.promote(a, 'PREVIEW', ''), 'INVALID_HANDLE')
   await rejects(h.replaceProgram(a, programs.basic, options()), 'INVALID_HANDLE')
-  h.notifyEdits(a, true)
+  h.notifyEdits(a, editsState(true))
   await finish(h.dispose())
 })
 
@@ -2295,8 +2493,8 @@ test('coalescing remains eligible at all 256 slots and rejected events consume n
   await queued(h, a, p, () => {
     for (let i = 0; i < 239; i++) lastSeq = accepted(post(h, a, 'add', 1))
     for (let i = 0; i < 16; i++) accepted(h.postRefresh(a, 'APP'))
-    accepted(h.postTick(a, tick('at-capacity', 2), false))
-    coalesced(h.postTick(a, tick('at-capacity', 3), false))
+    accepted(hotTick(h, a, 'at-capacity', 2))
+    coalesced(hotTick(h, a, 'at-capacity', 3))
     pressure(post(h, a, 'add', 900))
     pressure(h.postRefresh(a, 'APP'))
     barrier = watch(h.requestSnapshot(a))
@@ -2337,11 +2535,11 @@ test('effect result closes coalescing segment and precedes snapshot barrier', as
   const id = p.effects[0].effectId
   let barrier
   await queued(h, a, p, () => {
-    accepted(h.postTick(a, tick('t', 2), false))
+    accepted(hotTick(h, a, 't', 2))
     accepted(h.postEffectResult(a, id, 'ok'))
-    accepted(h.postTick(a, tick('t', 3), false))
+    accepted(hotTick(h, a, 't', 3))
     barrier = watch(h.requestSnapshot(a))
-    accepted(h.postTick(a, tick('t', 4), false))
+    accepted(hotTick(h, a, 't', 4))
   })
   assert.deepEqual(stateOf(await finish(barrier)).marks, [0, 2, 2, 3])
   assert.deepEqual((await snapshot(h, a)).marks, [0, 2, 2, 3, 4])
@@ -2712,7 +2910,7 @@ test('requestDraw backpressure leaves overlapping queued nodes unchanged and adm
   let barrier
   await queued(h, a, p, () => {
     accepted(h.requestDraw(a, [draw(1)]))
-    for (let i = 0; i < 239; i++) accepted(h.postTick(a, tick('fast-' + i, 1), false))
+    for (let i = 0; i < 239; i++) accepted(hotTick(h, a, 'fast-' + i, 1))
     pressure(h.requestDraw(a, [draw(1, 'drawOther'), draw(2)]))
     pressure(h.requestDraw(a, [draw(1, 'drawOther'), draw(1, 'draw', 2)]))
     coalesced(h.requestDraw(a, [draw(1)]))
@@ -2795,7 +2993,7 @@ test('SCENE admissions detach all fields and arrays and remain ordered barriers'
   const h = host(), p = probe(), a = await acquire(h, p, programs.world)
   let seq
   await queued(h, a, p, () => {
-    accepted(h.postTick(a, tick('same', 1), false))
+    accepted(hotTick(h, a, 'same', 1))
     const event = sceneInput(a, sceneEvent({ dir: [0.5, -0.25, 1] }))
     seq = accepted(h.postInput(a, event))
     event.payload.scene.dir[0] = 100
@@ -2811,7 +3009,7 @@ test('SCENE admissions detach all fields and arrays and remain ordered barriers'
     event.payload.scene.values[0] = 100
     event.payload.scene = sceneEvent({ speed: 100 })
     event.skipIfSame = false
-    accepted(h.postTick(a, tick('same', 2), false))
+    accepted(hotTick(h, a, 'same', 2))
   })
   const state = await snapshot(h, a)
   assert.equal(state.n, 8)
@@ -3027,7 +3225,7 @@ test('world build and SCENE handler errors drain animation work once and allow e
     await queued(h, a, p, () => {
       seq = kind === 'world' ? accepted(post(h, a, 'change', 30)) :
         accepted(h.postInput(a, sceneInput(a, sceneEvent(), { action: 'worldFail' })))
-      accepted(h.postTick(a, tick('fast', 100), false))
+      accepted(hotTick(h, a, 'fast', 100))
       accepted(h.postSurfaceFrame(a, surface(100)))
       accepted(post(h, a, 'add', kind === 'world' ? -30 : 1))
     })
@@ -3054,11 +3252,11 @@ test('world-only saves apply loop start first, defer edits and publish committed
   await finish(h.whenIdle())
   assert.equal(ioCount(), 0)
   advance(1)
-  h.notifyEdits(a, true)
+  h.notifyEdits(a, editsState(true))
   accepted(h.postSurfaceFrame(a, worldFrame()))
   await finish(h.whenIdle())
   assert.equal(ioCount(), 0)
-  h.notifyEdits(a, false)
+  h.notifyEdits(a, editsState(false))
   accepted(h.postSurfaceFrame(a, worldFrame()))
   await finish(h.whenIdle())
   assert.equal(count('task-submit'), count('task-result'))
@@ -3096,10 +3294,10 @@ test('world-only save turns separate adjacent coalescing surface and tick segmen
   const h = host(), p = probe(), a = await acquire(h, p)
   await queued(h, a, p, () => {
     accepted(h.postSurfaceFrame(a, surface(1)))
-    accepted(h.postTick(a, tick('same', 2), false))
+    accepted(hotTick(h, a, 'same', 2))
     accepted(h.postSurfaceFrame(a, worldFrame()))
     accepted(h.postSurfaceFrame(a, surface(3)))
-    accepted(h.postTick(a, tick('same', 4), false))
+    accepted(hotTick(h, a, 'same', 4))
   })
   assert.deepEqual((await snapshot(h, a)).marks, [1, 2, 3, 4])
   assert.equal(p.errors.length, 0)
@@ -3150,7 +3348,7 @@ function delayedActors() {
   const { ProjectStoreStateServices } = load(path.join(root, 'runtime/ProjectStoreStateServices.ets'))
   const factory = (callbacks, owner) => {
     const real = new AppActor(callbacks, owner, new ProjectStoreStateServices())
-    const control = { real, callbacks, owner, calls: [], gates: new Map(), facade: {} }
+    const control = { real, callbacks, owner, calls: [], gates: new Map(), facade: { tickers: real.tickers } }
     control.hold = method => {
       const gate = deferred()
       control.gates.set(method, gate)
@@ -5077,7 +5275,11 @@ test('dormant settle bypasses full mailbox capacity and keeps source hold under 
   }
   accepted(h.postWidgetAction(a, f.action, f.dependencies))
   await microtasks()
-  for (let i = 0; i < 240; i++) accepted(h.postTick(a, tick('ordered-' + i, 0), true))
+  for (let i = 0; i < 240; i++) accepted(orderedTick(h, a, 'ordered-' + i, 0))
+  const { flushes } = record.actor.tickers
+  pressure(orderedTick(h, a, 'overflow', 0))
+  assert.equal(flushes.has('overflow'), false)
+  assert.equal(flushes.size, 240)
   for (let i = 0; i < 16; i++) accepted(h.postRefresh(a, 'APP'))
   assert.equal(record.eventSlots, 256)
   actionGate.resolve()
@@ -5090,6 +5292,7 @@ test('dormant settle bypasses full mailbox capacity and keeps source hold under 
   await until(() => record.current?.kind === 'WIDGET_SETTLE')
   settleGate.resolve()
   await finish(h.whenIdle())
+  assert.equal(flushes.size, 0)
   assert.equal(f.released(), 1)
   assert.equal(f.events.filter(event => event[0] === 'respond').length, 1)
   assert.equal(f.diagnostics.at(-1).settle.outcome, 'skipped')
@@ -5958,6 +6161,7 @@ async function main() {
           }
         }
         timers.clear()
+        actorIntervals.clear()
       }
     }
   } finally {

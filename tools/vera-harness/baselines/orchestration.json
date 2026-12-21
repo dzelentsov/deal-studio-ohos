@@ -1292,28 +1292,28 @@
           },
           {
             "session": "session-2",
+            "event": "TICK_DUE",
+            "at": 0,
+            "attributes": {
+              "tickerId": "23936093cd10faad"
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "TICK_FLUSHED",
+            "at": 0,
+            "attributes": {
+              "tickerId": "23936093cd10faad"
+            }
+          },
+          {
+            "session": "session-2",
             "event": "TICK_DELIVERED",
             "at": 0,
             "attributes": {
               "action": "tick",
               "tickerId": "23936093cd10faad",
               "class": "slow"
-            }
-          },
-          {
-            "session": "session-2",
-            "event": "FIELD_ACTION_ENQUEUE",
-            "at": 0,
-            "attributes": {
-              "action": "tick"
-            }
-          },
-          {
-            "session": "session-2",
-            "event": "FIELD_ACTION_APPLY",
-            "at": 0,
-            "attributes": {
-              "action": "tick"
             }
           },
           {
@@ -1462,7 +1462,7 @@
             "event": "TIMERS_STOPPED",
             "at": 0,
             "attributes": {
-              "reason": "RELEASE"
+              "reason": "DISAPPEAR"
             }
           }
         ]
@@ -1682,6 +1682,169 @@
             "attributes": {
               "result": "OK",
               "nodeId": 0
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "SURFACE_FRAME",
+            "at": 0,
+            "attributes": {
+              "actions": [
+                "step"
+              ],
+              "draws": [
+                "draw"
+              ],
+              "save": "NOT_DUE"
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "RESUME_STATE_RELOAD",
+            "at": 0,
+            "attributes": {
+              "changed": false
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "EXECUTE",
+            "at": 0,
+            "attributes": {
+              "entry": "view",
+              "kind": "VIEW"
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "FRAME",
+            "at": 0,
+            "attributes": {
+              "treeHash": "ae094108f91b78b0",
+              "reveal": false
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "FRAME",
+            "at": 0,
+            "attributes": {
+              "treeHash": "ae094108f91b78b0",
+              "reveal": false
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "STATE_DIRTY",
+            "at": 0,
+            "attributes": {
+              "generation": 1,
+              "baseRevision": 1,
+              "dirtyAgeMs": 1500,
+              "transientFailures": 0,
+              "reloadAttempts": 0,
+              "stage": "commit",
+              "dirty": true
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "EXECUTE",
+            "at": 0,
+            "attributes": {
+              "entry": "draw",
+              "kind": "DRAW"
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "DRAW",
+            "at": 0,
+            "attributes": {
+              "result": "OK",
+              "nodeId": 0
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "FRAME",
+            "at": 0,
+            "attributes": {
+              "treeHash": "77074ba47c72c9de",
+              "reveal": false
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "SURFACE_FRAME",
+            "at": 0,
+            "attributes": {
+              "actions": [
+                "step"
+              ],
+              "draws": [
+                "draw"
+              ],
+              "save": "NOT_DUE"
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "STATE_DIRTY",
+            "at": 0,
+            "attributes": {
+              "generation": 1,
+              "baseRevision": 1,
+              "dirtyAgeMs": 3000,
+              "transientFailures": 0,
+              "reloadAttempts": 0,
+              "stage": "commit",
+              "dirty": true
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "EXECUTE",
+            "at": 0,
+            "attributes": {
+              "entry": "draw",
+              "kind": "DRAW"
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "DRAW",
+            "at": 0,
+            "attributes": {
+              "result": "OK",
+              "nodeId": 0
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "EXECUTE",
+            "at": 0,
+            "attributes": {
+              "entry": "view",
+              "kind": "VIEW"
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "FRAME",
+            "at": 0,
+            "attributes": {
+              "treeHash": "ae094108f91b78b0",
+              "reveal": false
+            }
+          },
+          {
+            "session": "session-2",
+            "event": "FRAME",
+            "at": 0,
+            "attributes": {
+              "treeHash": "ae094108f91b78b0",
+              "reveal": false
             }
           },
           {
@@ -5842,7 +6005,7 @@
             "event": "TIMERS_STOPPED",
             "at": 0,
             "attributes": {
-              "reason": "RELEASE"
+              "reason": "DISAPPEAR"
             }
           }
         ]

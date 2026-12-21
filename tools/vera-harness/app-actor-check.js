@@ -373,9 +373,10 @@ test('current-source identity and private ownership; preview has no second execu
   assert.match(preview, /import\s*\{[^}]*InProcessHost[^}]*\}\s*from\s*['"]\.\.\/runtime\/InProcessHost['"]/m)
   assert.match(preview, /class\s+PreviewSubscriber\s+implements\s+AppSubscriber/)
   assert(!/\bAppActor\b|\bRuntimeValue\b|\bnew\s+(VirtualMachine|UiHostEnvironment)\b|\bvm!?\.execute\s*\(|\bcurrentState\b|\bcarryState\s*\(|\bstore\.(loadState|saveState)\s*\(/.test(preview))
-  for (const method of ['acquire', 'promote', 'replaceProgram', 'release', 'postInput', 'postTick', 'postSurfaceFrame', 'requestDraw', 'requestSnapshot']) {
+  for (const method of ['acquire', 'promote', 'replaceProgram', 'release', 'postInput', 'completeTickerFlush', 'postSurfaceFrame', 'requestDraw', 'requestSnapshot']) {
     assert(preview.includes('this.runtime.' + method + '('), method + ' delegated to host')
   }
+  assert(!preview.includes('this.runtime.postTick('), 'timer delivery is owned by the host')
   const gfx = fs.readFileSync(path.join(root, 'vera/GfxPaint.ets'), 'utf8')
   assert(!/from\s+['"](?:@kit\.|@ohos\.|.*VeraInterpreter)/.test(gfx))
   assert.match(gfx, /from ['"]\.\/VeraTheme['"]/)

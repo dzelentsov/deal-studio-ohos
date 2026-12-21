@@ -1,3 +1,4 @@
+import type { ActorTickers } from './ActorTickers'
 import type { AppActorCallbacks, AppActorCheckpoint } from '../AppActor'
 import type { ProgramRef, AcquireOptions } from './Messages'
 import type { RuntimeValue } from '../../vera/VeraInterpreter'
@@ -35,6 +36,7 @@ export interface WidgetTurnActor {
 }
 
 export interface HostActor extends WidgetTurnActor, FrameActor {
+  readonly tickers?: ActorTickers
   initialize(program: ProgramRef, options: AcquireOptions, refresh?: boolean, validate?: () => void): void | Promise<void>
   promote(options: AcquireOptions): void | Promise<void>
   reconcileState(): void | Promise<void>

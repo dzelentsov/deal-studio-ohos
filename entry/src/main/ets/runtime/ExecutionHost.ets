@@ -1,5 +1,5 @@
 import type { AdmissionResult, ActorHandle, AcquireOptions, AppSubscriber, DrawRequest, InputEvent,
-  ProgramRef, RuntimeMode, SurfaceFrameEvent, TickEvent } from './shared/Messages'
+  EditsState, PauseReason, ProgramRef, RuntimeMode, SurfaceFrameEvent } from './shared/Messages'
 import type { EffectResultHost } from './HostEffectsBridge'
 import type { HostWidgetActionDependencies } from './host/WidgetChains'
 import type { StateSnapshot } from './shared/StatePort'
@@ -22,7 +22,7 @@ export interface ExecutionHost extends EffectResultHost {
   replaceProgram(handle: ActorHandle, program: ProgramRef, options: AcquireOptions): Promise<ActorHandle>
   release(handle: ActorHandle, options?: ReleaseOptions): Promise<void>
   postInput(handle: ActorHandle, input: InputEvent): AdmissionResult
-  postTick(handle: ActorHandle, tick: TickEvent, ordered: boolean): AdmissionResult
+  completeTickerFlush(handle: ActorHandle, tickRequestId: string): AdmissionResult
   postSurfaceFrame(handle: ActorHandle, frame: SurfaceFrameEvent): AdmissionResult
   acquireWidgetAction(program: ProgramRef, options: AcquireOptions, action: WidgetAction,
     dependencies: HostWidgetActionDependencies,
@@ -39,6 +39,9 @@ export interface ExecutionHost extends EffectResultHost {
   committedState(appId: string): StateSnapshot | null | undefined
   requestSnapshot(handle: ActorHandle): Promise<string>
   checkpointBackground(): Promise<void>
-  notifyEdits(handle: ActorHandle, pending: boolean): void
+  pause(handle: ActorHandle, reason: PauseReason): void
+  resume(handle: ActorHandle): void
+  notifyComposition(handle: ActorHandle, composing: boolean): void
+  notifyEdits(handle: ActorHandle, state: EditsState): void
   dispose(): Promise<void>
 }
