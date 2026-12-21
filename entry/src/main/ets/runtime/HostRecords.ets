@@ -1,9 +1,10 @@
 import type { AppActorCallbacks } from './AppActor'
 import type { ProjectStateRecoveryOwner } from '../vera/ProjectStateMigration'
 import type { AcquireOptions, ActorHandle, AppSubscriber, DrawRequest, InputEvent,
-  ProgramRef, SurfaceFrameEvent, TickEvent, UiFrame } from './shared/Messages'
+  ProgramRef, SurfaceFrameEvent, UiFrame } from './shared/Messages'
 import type { WidgetEventChain } from './host/WidgetChains'
 import type { HostActor } from './shared/HostActor'
+import type { ActorTicker, TickerFiring } from './shared/ActorPorts'
 import type { HostPublicationFence } from './HostPublication'
 
 export type HostActorFactory = (callbacks: AppActorCallbacks, traceOwner: Object) => HostActor
@@ -42,7 +43,10 @@ export class MailboxEntry {
   admissions: number = 0
   inputSeq: number | undefined = undefined
   input: InputEvent | null = null
-  tick: TickEvent | null = null
+  ticker: ActorTicker | null = null
+  tickerFiring: TickerFiring | null = null
+  /** Set on a TICK entry: the FLUSH_AWARE request it completes. */
+  tickRequestId: string = ''
   surface: SurfaceFrameEvent | null = null
   draws: DrawRequest[] = []
   effectId: number = 0
@@ -81,6 +85,7 @@ export class ActorRecord {
   mailbox: MailboxEntry[] = []
   current: MailboxEntry | null = null
   effects: Map<number, PendingEffect> = new Map<number, PendingEffect>()
+  tickerRetries: Map<string, MailboxEntry> = new Map<string, MailboxEntry>()
   vmGeneration: number = 1
   inputSeq: number = 0
   appliedSeq: number = 0

@@ -1,4 +1,5 @@
 import { WorldSpec } from '../../vera/VeraScene'
+import type { TickerDue } from './ActorPorts'
 
 export interface ProgramRef {
   vbc2: string
@@ -32,6 +33,7 @@ export interface SurfaceFrameEvent {
   actions: string[]
   draws: DrawRequest[]
   loopStartedAt?: number
+  resumeFrame?: boolean
   worldOnly?: boolean
   worldStopping?: boolean
 }
@@ -72,10 +74,11 @@ export interface InputEvent {
   skipIfSame?: boolean
 }
 
-export interface TickEvent {
-  tickerId: string
-  action: string
-  elapsed: number
+export type PauseReason = 'BACKGROUND' | 'PAGE_HIDDEN'
+
+export interface EditsState {
+  uncommitted: boolean
+  pending: boolean
 }
 
 export interface SceneDraw {
@@ -134,6 +137,7 @@ export interface AppSubscriber {
   onActorHandle?(handle: ActorHandle, reason?: 'REPLACE' | 'PROMOTE'): void
   flushPendingInputFor(appId: string): void | Promise<void>
   onMailboxWritable(): void
+  onTickerDue?(due: TickerDue): void
 }
 
 export type HostOperationError =

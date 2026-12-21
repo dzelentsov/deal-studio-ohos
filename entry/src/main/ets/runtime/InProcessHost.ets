@@ -5,9 +5,9 @@ import { scheduleCardRefresh } from '../vera/FormUpdater'
 import type { CardRefreshSaveReason, WidgetActionTarget } from '../vera/FormUpdater'
 import type { ProjectStateLifecyclePort, ProjectStateScope, ProjectStateRemovalBarrier,
   ProjectRemovalOutcome, ProjectStateRecoveryOwner, ProjectStateRecoveryBarrier } from '../vera/ProjectStateMigration'
-import { AcquireOptions, ActorHandle, AdmissionResult, AppSubscriber, DrawRequest,
-  HostOperationError, HostStateVersion, InputEvent, InputPayload, ProgramRef, RuntimeMode,
-  SceneEventPayload, SurfaceFrameEvent, TickEvent } from './shared/Messages'
+import { AcquireOptions, ActorHandle, AdmissionResult, AppSubscriber, DrawRequest, EditsState,
+  HostOperationError, HostStateVersion, InputEvent, InputPayload, PauseReason, ProgramRef, RuntimeMode,
+  SceneEventPayload, SurfaceFrameEvent } from './shared/Messages'
 import { RuntimeValue, VeraNumberValue, VeraStringValue, VeraBooleanValue } from '../vera/VeraInterpreter'
 import { HostEffect } from '../vera/VeraUi'
 import { pointerValue } from '../vera/VeraGfx'
@@ -25,7 +25,10 @@ import { HostWidgetEvents } from './HostWidgetEvents'
 import type { HostWidgetEventsPort, WidgetActionEntryContext, WidgetContinuationKind,
   WidgetEntryContext } from './HostWidgetEvents'
 import { ActorRecord, HostLease, MailboxEntry, PendingEffect } from './HostRecords'
+import { SURFACE_FRAME_ELAPSED_CAP_MS, SURFACE_RESUME_ELAPSED_CAP_MS } from './HostPolicy'
 import type { HostActor } from './shared/HostActor'
+import { RealActorEnv } from './shared/ActorEnv'
+import type { ActorTickerPort, TickerDue, TickerFiring } from './shared/ActorPorts'
 import type { HostActorFactory } from './HostRecords'
 import { HostPublication, makeRevisionedEffect, makeStateSnapshot, publicationCounter } from './HostPublication'
 import type { HostPublicationPort } from './HostPublication'
@@ -77,6 +80,18 @@ class HostStateRecoveryBarrier implements ProjectStateRecoveryBarrier {
   }
 
   release(): void {}
+}
+
+class InProcessTickerPort implements ActorTickerPort {
+  private readonly deliver: (due: TickerDue) => void
+
+  constructor(deliver: (due: TickerDue) => void) {
+    this.deliver = deliver
+  }
+
+  emitTickerDue(due: TickerDue): void {
+    this.deliver(due)
+  }
 }
 
 export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
@@ -154,6 +169,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     this.records.forEach((record: ActorRecord): void => {
       if (!this.matchesStateScope(record, matches)) { return }
       record.fenced = true
+      this.cancelTickerWork(record)
       if (record.idleTimer !== -1) { clearTimeout(record.idleTimer); record.idleTimer = -1 }
       affected.add(record)
     })
@@ -193,6 +209,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
         return
       }
       record.fenced = true
+      this.cancelTickerWork(record)
       if (record.idleTimer !== -1) { clearTimeout(record.idleTimer); record.idleTimer = -1 }
       affected.add(record)
     })
@@ -325,6 +342,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     let reopen = !initialize && target.initialized && target.leases.size === 0
     let lease = this.createLease(target)
     lease.ui = subscriber !== null
+    this.syncTickerUi(target)
     if (widget !== null) { this.linkWidgetChain(lease, widget) }
     let entry = new MailboxEntry(initialize ? 'INITIALIZE' : 'ACQUIRE', lease)
     entry.reopen = reopen
@@ -380,6 +398,9 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
       this.assertRecordAdmission(lease.record)
     } catch (error) { return Promise.reject(error as Error) }
     lease.state = 'CLOSING'
+    if (lease.record!.actor?.tickers?.ownsUi(lease.handle.leaseId) === true) {
+      this.syncTickerUi(lease.record!)
+    }
     let entry = new MailboxEntry('RELEASE', lease)
     entry.saveState = options !== undefined && options.saveState === true
     let promise = new Promise<void>((resolve, reject) => {
@@ -430,25 +451,81 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     return this.admit(lease.record!, entry, !entry.coalescing)
   }
 
-  postTick(handle: ActorHandle, tick: TickEvent, ordered: boolean): AdmissionResult {
+  private syncTickerUi(record: ActorRecord): void {
+    let tickers = record.actor?.tickers
+    if (tickers === undefined) { return }
+    let leases = Array.from(record.leases.values())
+    let lease = leases.find((candidate: HostLease): boolean => candidate.ui && candidate.state === 'ACTIVE') ??
+      leases.find((candidate: HostLease): boolean => candidate.ui && candidate.state === 'PENDING')
+    let leaseId = lease?.handle.leaseId ?? ''
+    if (!tickers.ownsUi(leaseId)) { record.tickerRetries.clear() }
+    tickers.attachUi(leaseId)
+  }
+
+  private validTickerEntry(record: ActorRecord, entry: MailboxEntry): boolean {
+    return !this.disposed && !record.fenced && !record.transitioning && this.validEntry(record, entry) &&
+      entry.lease.state === 'ACTIVE' && record.initialized && record.actor!.ready() && entry.ticker!.isCurrent() &&
+      record.actor!.tickers?.ownsUi(entry.handle.leaseId) === true
+  }
+
+  private enqueueTickerFiring(record: ActorRecord, firing: TickerFiring): void {
+    if (record.transitioning || (!firing.hot && record.subscriber?.onTickerDue === undefined)) { return }
+    let lease = Array.from(record.leases.values()).find((candidate: HostLease): boolean =>
+      candidate.state === 'ACTIVE' && record.actor?.tickers?.ownsUi(candidate.handle.leaseId) === true)
+    if (lease === undefined || this.liveLease(lease.handle) !== lease) { return }
+    let ticker = firing.ticker
+    if (!ticker.isCurrent()) { return }
+    let entry = new MailboxEntry(firing.hot ? 'HOT_TICK' : 'TICK_FIRING', lease)
+    entry.tickerFiring = firing
+    entry.ticker = ticker
+    entry.key = ticker.tickerId
+    entry.coalescing = true
+    record.tickerRetries.delete(entry.key)
+    if (this.admit(record, entry, false, true).status === 'BACKPRESSURE') {
+      record.tickerRetries.set(entry.key, entry)
+    }
+  }
+
+  private retryTickerFirings(record: ActorRecord): void {
+    record.tickerRetries.forEach((entry: MailboxEntry, id: string): void => {
+      if (!this.validTickerEntry(record, entry)) { record.tickerRetries.delete(id); return }
+      if (this.admit(record, entry, false, true).status !== 'BACKPRESSURE') { record.tickerRetries.delete(id) }
+    })
+  }
+
+  completeTickerFlush(handle: ActorHandle, tickRequestId: string): AdmissionResult {
     let lease = this.liveLease(handle)
     if (lease === null) { return this.rejected(handle) }
-    if (tick.action.length === 0 || tick.tickerId.length === 0) {
-      return { status: 'REJECTED', reason: 'INVALID_TICK' }
+    let record = lease.record!
+    let tickers = record.actor?.tickers
+    if (record.transitioning || tickers === undefined || !tickers.ownsUi(handle.leaseId)) {
+      return { status: 'REJECTED', reason: 'STALE_TICK_REQUEST' }
     }
+    let ticker = tickers.flushTicker(tickRequestId)
+    if (ticker === undefined) { return { status: 'REJECTED', reason: 'STALE_TICK_REQUEST' } }
+    if (!this.capacity(record, false)) { return { status: 'BACKPRESSURE' } }
     let entry = new MailboxEntry('TICK', lease)
-    entry.tick = { tickerId: tick.tickerId, action: tick.action, elapsed: tick.elapsed }
-    entry.coalescing = !ordered
-    entry.key = tick.tickerId
-    return this.admit(lease.record!, entry, ordered)
+    entry.ticker = ticker
+    entry.tickRequestId = tickRequestId
+    this.enqueueEvent(record, entry, true)
+    tickers.admitFlush(tickRequestId)
+    this.kick(record)
+    return { status: 'ACCEPTED', inputSeq: entry.inputSeq }
+  }
+
+  private cancelTickerWork(record: ActorRecord): void {
+    record.tickerRetries.clear()
+    record.actor?.tickers?.cancelFlushes()
   }
 
   postSurfaceFrame(handle: ActorHandle, frame: SurfaceFrameEvent): AdmissionResult {
     let lease = this.liveLease(handle)
     if (lease === null) { return this.rejected(handle) }
     let entry = new MailboxEntry('SURFACE_FRAME', lease)
-    entry.surface = { elapsed: frame.elapsed, actions: frame.actions.slice(), draws: this.copyDraws(frame.draws),
-      loopStartedAt: frame.loopStartedAt, worldOnly: frame.worldOnly, worldStopping: frame.worldStopping }
+    let cap = frame.resumeFrame === true ? SURFACE_RESUME_ELAPSED_CAP_MS : SURFACE_FRAME_ELAPSED_CAP_MS
+    entry.surface = { elapsed: Math.min(cap, frame.elapsed), actions: frame.actions.slice(), draws: this.copyDraws(frame.draws),
+      loopStartedAt: frame.loopStartedAt, resumeFrame: frame.resumeFrame,
+      worldOnly: frame.worldOnly, worldStopping: frame.worldStopping }
     entry.coalescing = frame.worldOnly !== true && frame.worldStopping !== true
     entry.critical = frame.worldStopping === true
     entry.key = frame.worldOnly === true ? 'world' : 'surface'
@@ -711,9 +788,30 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     })
   }
 
-  notifyEdits(handle: ActorHandle, pending: boolean): void {
+  pause(handle: ActorHandle, reason: PauseReason): void {
+    if (reason !== 'BACKGROUND') { return }
+    let lease = this.liveLease(handle)
+    if (lease !== null && lease.ui) { lease.record!.actor?.tickers?.setPaused(handle.leaseId, true) }
+  }
+
+  resume(handle: ActorHandle): void {
+    let lease = this.liveLease(handle)
+    if (lease !== null && lease.ui && lease.record!.actor?.tickers?.setPaused(handle.leaseId, false) === true) {
+      lease.record!.segment++
+    }
+  }
+
+  notifyComposition(handle: ActorHandle, composing: boolean): void {
     let lease = this.activeLease(handle)
-    if (lease !== null) { lease.editsPending = pending }
+    if (lease !== null && lease.ui) { lease.record!.actor?.tickers?.setComposing(handle.leaseId, composing) }
+  }
+
+  notifyEdits(handle: ActorHandle, state: EditsState): void {
+    let lease = this.activeLease(handle)
+    if (lease !== null) {
+      lease.editsPending = state.pending
+      if (lease.ui) { lease.record!.actor?.tickers?.setEditsUncommitted(handle.leaseId, state.uncommitted) }
+    }
   }
 
   dispose(): Promise<void> {
@@ -733,6 +831,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
       if (this.disposeFailure === null) { this.disposeFailure = error }
     }
     Array.from(this.records).forEach((record: ActorRecord): void => {
+      this.cancelTickerWork(record)
       record.actor!.cancel()
       this.discard(record, () => true, 'ACTOR_NOT_READY')
       if (record.current === null) {
@@ -907,18 +1006,20 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     return false
   }
 
-  private admit(record: ActorRecord, entry: MailboxEntry, ordered: boolean): AdmissionResult {
+  private admit(record: ActorRecord, entry: MailboxEntry, ordered: boolean, defer: boolean = false): AdmissionResult {
     if (entry.coalescing) {
       let prior = record.mailbox.find((candidate: MailboxEntry): boolean => candidate.coalescing &&
         candidate.kind === entry.kind && candidate.key === entry.key &&
-        candidate.lease === entry.lease && candidate.segment === record.segment)
+        candidate.lease === entry.lease && candidate.segment === record.segment && candidate.ticker === entry.ticker)
       if (prior !== undefined) {
-        if (entry.kind === 'TICK') {
-          prior.tick = { tickerId: entry.tick!.tickerId, action: entry.tick!.action,
-            elapsed: prior.tick!.elapsed + entry.tick!.elapsed }
+        if (entry.tickerFiring !== null) {
+          prior.tickerFiring = entry.tickerFiring
+          return { status: 'COALESCED' }
         } else if (entry.kind === 'SURFACE_FRAME') {
-          prior.surface = { elapsed: Math.min(100, prior.surface!.elapsed + entry.surface!.elapsed),
-            actions: entry.surface!.actions, draws: entry.surface!.draws,
+          let resumeFrame = prior.surface!.resumeFrame === true || entry.surface!.resumeFrame === true
+          let cap = resumeFrame ? SURFACE_RESUME_ELAPSED_CAP_MS : SURFACE_FRAME_ELAPSED_CAP_MS
+          prior.surface = { elapsed: Math.min(cap, prior.surface!.elapsed + entry.surface!.elapsed),
+            actions: entry.surface!.actions, draws: entry.surface!.draws, resumeFrame: resumeFrame,
             loopStartedAt: entry.surface!.loopStartedAt !== undefined
               ? entry.surface!.loopStartedAt : prior.surface!.loopStartedAt,
             worldOnly: entry.surface!.worldOnly, worldStopping: entry.surface!.worldStopping }
@@ -933,6 +1034,12 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     if (!this.capacity(record, entry.critical)) { return { status: 'BACKPRESSURE' } }
     this.enqueueEvent(record, entry, ordered)
     let result: AdmissionResult = { status: 'ACCEPTED', inputSeq: entry.inputSeq }
+    if (defer && !this.draining && this.drainTimer === -1) {
+      this.drainTimer = setTimeout(() => {
+        this.drainTimer = -1
+        this.drain()
+      }, 0)
+    }
     this.kick(record)
     return result
   }
@@ -1017,6 +1124,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     if (this.disposed) { this.destroyRecord(record) }
     else {
       this.writable(record)
+      this.retryTickerFirings(record)
       this.kick(record)
     }
     this.settleRecord(record)
@@ -1180,6 +1288,13 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
         })
       })
     }
+    if (entry.tickerFiring !== null) {
+      if (!this.validTickerEntry(record, entry)) { return }
+      return record.actor!.tickers?.runFiring(entry.tickerFiring!)
+    }
+    if (entry.tickRequestId.length > 0) {
+      return record.actor?.tickers?.runFlushed(entry.tickRequestId, this.validTickerEntry(record, entry))
+    }
     if (!this.validEntry(record, entry)) {
       if ((entry.kind === 'INITIALIZE' || entry.kind === 'ACQUIRE') && entry.lease.record === record) {
         this.removeLease(record, entry.lease)
@@ -1211,8 +1326,6 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
       case 'INPUT':
         return actor.dispatch(entry.input!.action, this.payload(entry.input!.payload), entry.input!.persist,
           entry.input!.kind, entry.input!.skipIfSame || false)
-      case 'TICK':
-        return actor.dispatch(entry.tick!.action, new VeraNumberValue(entry.tick!.elapsed), true, 'TICK')
       case 'EFFECT_RESULT': {
         let effect = record.effects.get(entry.effectId)
         record.effects.delete(entry.effectId)
@@ -1232,7 +1345,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
         let started = this.now()
         if (entry.surface!.loopStartedAt !== undefined) { actor.beginSurfaceLoop(entry.surface!.loopStartedAt!) }
         if (entry.surface!.worldOnly === true) {
-          return chain(actor.worldSave(Date.now(), this.editsPending(record), entry.surface!.worldStopping === true),
+          return chain(actor.worldSave(this.now(), this.editsPending(record), entry.surface!.worldStopping === true),
             (save: string): void => {
               StageTrace.emit(record, 'SURFACE_FRAME', { actions: [], draws: [], save: save })
             })
@@ -1331,6 +1444,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
               return
             }
             entry.lease.state = 'ACTIVE'
+            this.syncTickerUi(record)
             let event = entry.lease.widget
             if (event !== null && (record.actor!.runWidgetAction === undefined ||
                 record.actor!.runWidgetEffectResult === undefined || event instanceof WidgetActionChain &&
@@ -1382,6 +1496,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     let candidateStarted = false
     let committed = false
     record.transitioning = true
+    this.cancelTickerWork(record)
     record.deliveries = []
     record.firstFrameFailed = false
     record.requiringFirstFrame = true
@@ -1422,6 +1537,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
             record.frameSeq = 0
             record.lastFrame = null
             this.createActor(record)
+            if (oldActor.tickers !== undefined) { record.actor!.tickers?.adoptUi(oldActor.tickers!) }
             return record.actor!.initialize(record.program, options, false)
           }
           return record.actor!.promote(options)
@@ -1501,6 +1617,8 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
       }
       let candidate = record.actor!
       record.actor = oldActor
+      // Flags pushed during the failed replace reached the candidate; the surviving actor takes them over.
+      if (candidate !== oldActor && candidate.tickers !== undefined) { oldActor.tickers?.adoptUi(candidate.tickers!) }
       record.retiring = candidate !== oldActor ? candidate : null
       record.appId = oldAppId
       record.program = oldProgram
@@ -1577,8 +1695,12 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
       if (effect.leaseId === lease.handle.leaseId) { stale.push(id) }
     })
     for (let id of stale) { record.effects.delete(id) }
-    if (!Array.from(record.leases.values()).some((candidate: HostLease): boolean => candidate.ui)) {
-      record.subscriber = null
+    if (lease.ui) {
+      record.actor?.tickers?.forgetUi(lease.handle.leaseId)
+      this.syncTickerUi(record)
+      if (!Array.from(record.leases.values()).some((candidate: HostLease): boolean => candidate.ui)) {
+        record.subscriber = null
+      }
     }
     if (record.leases.size === 0) {
       record.blockedCritical = false
@@ -1614,6 +1736,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     record.vmGeneration = next.vmGeneration
     record.stateRevision = next.stateRevision
     if (!changed) { return }
+    this.cancelTickerWork(record)
     record.lastFrame = null
     record.effects.clear()
     let renewed: HostLease[] = []
@@ -1656,9 +1779,16 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     record.recoveryOwner = null
     let actor: HostActor | null = null
     let owns = (): boolean => !this.disposed && !record.destroyed && record.actor === actor
+    const tickerPort = new InProcessTickerPort((due: TickerDue): void => {
+      if (owns()) { safe(() => record.subscriber?.onTickerDue?.(due)) }
+    })
     let callbacks: AppActorCallbacks = {
       identity: (): string => record.appId,
       generation: (): number => record.vmGeneration,
+      enqueueTickerFiring: (firing: TickerFiring): void => {
+        if (owns()) { this.enqueueTickerFiring(record, firing) }
+      },
+      tickerPort: tickerPort,
       version: (version: AppActorTurnVersion): void => { if (owns()) { this.alignVersion(record, version) } },
       durable: (): void => { if (owns()) { record.durable = true } },
       recoveryOwner: (owner: ProjectStateRecoveryOwner | null): void => {
@@ -1707,7 +1837,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
       },
       error: (kind: string, message: string): void => { if (owns()) { this.report(record, kind, message) } }
     }
-    actor = this.actorFactory === null ? new AppActor(callbacks, record, this.stateServices) :
+    actor = this.actorFactory === null ? new AppActor(callbacks, record, this.stateServices, new RealActorEnv(this.now)) :
       this.actorFactory!(callbacks, record)
     record.actor = actor
   }
@@ -1842,8 +1972,10 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
         normalized === 'world' || normalized === 'scene') {
       record.turnFailed = true
       if (record.deliveries === null) {
+        this.cancelTickerWork(record)
+        record.actor?.tickers?.stop()
         this.discard(record, (entry: MailboxEntry): boolean => entry.kind === 'TICK' ||
-          entry.kind === 'SURFACE_FRAME', 'INVALID_HANDLE')
+          entry.tickerFiring !== null || entry.kind === 'SURFACE_FRAME', 'INVALID_HANDLE')
       }
     } else if (normalized === 'init') { record.turnFailed = true }
     if (this.disposed || record.destroyed || record.subscriber === null) { return }
@@ -1885,6 +2017,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
   private destroyRecord(record: ActorRecord): void | Promise<void> {
     if (record.destroyed) { return record.destruction || undefined }
     record.destroyed = true
+    this.cancelTickerWork(record)
     if (record.idleTimer !== -1) { clearTimeout(record.idleTimer); record.idleTimer = -1 }
     this.discard(record, () => true, 'ACTOR_NOT_READY')
     record.effects.clear()

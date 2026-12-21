@@ -8,8 +8,11 @@ export interface ActorEnv {
 
 export class RealActorEnv implements ActorEnv {
   private timers: Map<string, number> = new Map<string, number>()
+  private clock: () => number
 
-  now(): number { return Date.now() }
+  constructor(clock: () => number = () => Date.now()) { this.clock = clock }
+
+  now(): number { return this.clock() }
   random(): number { return Math.random() }
 
   startTimer(id: string, intervalMs: number, cb: () => void): void {

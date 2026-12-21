@@ -42,10 +42,11 @@ export default class VeraFormAbility extends FormExtensionAbility {
         await previous.catch((): void => {})
         continue
       }
-      let pending = formProvider.updateForm(formId, binding)
-      this.publishing.set(formId, pending)
-      try { await pending }
-      finally { this.publishing.delete(formId) }
+      try {
+        let pending = formProvider.updateForm(formId, binding)
+        this.publishing.set(formId, pending)
+        await pending
+      } finally { this.publishing.delete(formId) }
       return
     }
   }

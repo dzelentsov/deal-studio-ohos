@@ -34,8 +34,10 @@ import { StageTrace } from '../runtime/trace/StageTrace'
 import { InProcessHost, HostOperationFailure } from '../runtime/InProcessHost'
 import { ProgramRef, AcquireOptions, EffectRequest, ActorHandle, AppSubscriber, UiFrame,
   RevisionedEffectRequest, StateSnapshotEnvelope, HostStateVersion,
-  InputPayload, InputEvent, DrawRequest, TickEvent, SurfaceFrameEvent, AdmissionResult } from '../runtime/shared/Messages'
+  InputPayload, InputEvent, DrawRequest, SurfaceFrameEvent, AdmissionResult } from '../runtime/shared/Messages'
 import { HostEffectsBridge, HostEffectsBinding, EffectResultHost } from '../runtime/HostEffectsBridge'
+import { SURFACE_FRAME_ELAPSED_CAP_MS, SURFACE_RESUME_ELAPSED_CAP_MS } from '../runtime/HostPolicy'
+import type { TickerDue } from '../runtime/shared/ActorPorts'
 import { effectConsentTitle, effectConsentValues } from '../runtime/EffectController'
 
 function numberPayload(value: number): InputPayload {
@@ -70,6 +72,7 @@ class PreviewSubscriber implements AppSubscriber {
   private flushInput: (appId: string) => void | Promise<void>
   private mailboxWritable: () => void
   private actorHandle: (handle: ActorHandle, reason?: 'REPLACE' | 'PROMOTE') => void
+  private tickerDue: (due: TickerDue) => void
 
   constructor(
     viewFrame: (frame: UiFrame) => void,
@@ -79,7 +82,8 @@ class PreviewSubscriber implements AppSubscriber {
     effectRequest: (effect: RevisionedEffectRequest) => void,
     flushInput: (appId: string) => void | Promise<void>,
     mailboxWritable: () => void,
-    actorHandle: (handle: ActorHandle, reason?: 'REPLACE' | 'PROMOTE') => void
+    actorHandle: (handle: ActorHandle, reason?: 'REPLACE' | 'PROMOTE') => void,
+    tickerDue: (due: TickerDue) => void
   ) {
     this.viewFrame = viewFrame
     this.errorHandler = errorHandler
@@ -89,8 +93,10 @@ class PreviewSubscriber implements AppSubscriber {
     this.flushInput = flushInput
     this.mailboxWritable = mailboxWritable
     this.actorHandle = actorHandle
+    this.tickerDue = tickerDue
   }
 
+  onTickerDue(due: TickerDue): void { this.tickerDue(due) }
   onViewFrame(frame: UiFrame): void { this.viewFrame(frame) }
   onError(kind: string, message: string, inputSeq?: number): void {
     this.errorHandler(kind, message, inputSeq)
@@ -145,9 +151,10 @@ class PreviewPost {
   segment: number = 0
   order: number = 0
   action: FieldAction | null = null
-  tick: TickEvent | null = null
-  tickerConfig: TimerConfig | null = null
   surface: SurfaceFrameEvent | null = null
+  surfaceAt: number = 0
+  surfaceLoopGeneration: number = 0
+  surfaceResumeGeneration: number = 0
   draws: DrawRequest[] = []
   constructor(kind: string) { this.kind = kind }
 }
@@ -156,8 +163,10 @@ class PreviewWaiter {
   generation: number
   resolve: () => void
   reject: (error: Error) => void
-  constructor(generation: number, resolve: () => void, reject: (error: Error) => void) {
-    this.generation = generation; this.resolve = resolve; this.reject = reject
+  /** A failure already reported when the wait began, which this waiter ignores; null rejects on any failure. */
+  tolerated: Error | null
+  constructor(generation: number, resolve: () => void, reject: (error: Error) => void, tolerated: Error | null) {
+    this.generation = generation; this.resolve = resolve; this.reject = reject; this.tolerated = tolerated
   }
 }
 
@@ -224,7 +233,6 @@ class FieldAction {
   inputSeq: number = -1
   order: number = 0
   posting: boolean = false
-  tickerId: string = ''
   fieldNode: LiveNode | null = null
   action: string
   payload: InputPayload
@@ -239,7 +247,6 @@ class FieldAction {
   dependencyCancellations: number[] = []
   surfaceInput: SurfaceInput | null = null
   surfaceId: number = -1
-  tickerConfig: TimerConfig | null = null
   constructor(action: string, payload: InputPayload, generation: number,
     persist: boolean = true, node: LiveNode | null = null) {
     this.action = action
@@ -264,19 +271,6 @@ class SurfaceInput {
   }
 }
 
-class TimerConfig {
-  interval: number
-  action: string
-  constructor(interval: number, action: string) {
-    this.interval = interval
-    this.action = action
-  }
-}
-
-/** Tickers at or above this interval are state/lifecycle events and must observe pending text edits. */
-const SLOW_TICK_MS: number = 500
-/** The longest a frame says has passed, in ms, so a pause -- the app in the background, a slow frame -- is not a leap. */
-const SURFACE_MAX_ELAPSED_MS: number = 100
 /**
  * The most world events (hits, settling) that reach the program in one frame: each is a VM call and, when it changes the
  * state, a build and a view refresh. Hits come at most four a second already (HIT_INTERVAL_S).
@@ -451,10 +445,51 @@ export struct VeraPreview {
    */
   @Prop seedState: string = ''
   @StorageProp('veraResume') @Watch('onResume') resumeSignal: number = 0
-  @StorageProp('veraForeground') appForeground: boolean = true
+  @StorageProp('veraForeground') @Watch('onForegroundChanged') appForeground: boolean = true
+
+  onForegroundChanged(): void {
+    if (this.disposed) { return }
+    if (!this.appForeground) {
+      if (this.surfaceBackgroundAt === undefined) {
+        this.surfaceBackgroundAt = Date.now()
+        this.surfaceBackgroundLoop = this.surfaceLoopGeneration
+        this.surfaceResumeGeneration++
+        this.surfaceResumePending = false
+        this.postSegment++
+        this.posts = this.posts.filter((post: PreviewPost): boolean => {
+          if (post.surface === null || post.surface!.worldStopping === true) { return true }
+          if (post.surfaceLoopGeneration === this.surfaceLoopGeneration && this.surfaceLoopStartedAt === undefined) {
+            this.surfaceLoopStartedAt = post.surface!.loopStartedAt
+          }
+          return false
+        })
+        this.lastSurfaceSampleAt = this.lastFrameAt
+      }
+    } else if (this.surfaceBackgroundAt !== undefined) {
+      if (!this.pageHidden && !this.previewOnly && this.handle !== null &&
+          this.surfaceBackgroundLoop === this.surfaceLoopGeneration && (this.surfaceSync !== null || this.surfaceTimer >= 0)) {
+        this.surfaceResumePending = true
+        if (this.lastSurfaceSampleAt === undefined) { this.lastSurfaceSampleAt = this.surfaceBackgroundAt! }
+      }
+      this.surfaceBackgroundAt = undefined
+    }
+    this.syncForegroundGate()
+    this.syncEditGate()
+  }
+
+  private syncForegroundGate(): void {
+    let handle = this.handle
+    if (handle === null || this.disposed ||
+        (this.foregroundGateHandle === handle && this.foregroundGateValue === this.appForeground)) { return }
+    if (this.appForeground) { this.runtime.resume(handle) }
+    else { this.runtime.pause(handle, 'BACKGROUND') }
+    this.foregroundGateHandle = handle
+    this.foregroundGateValue = this.appForeground
+  }
 
   onResume(): void {
     if (this.disposed || this.previewOnly) { return }
+    this.onForegroundChanged()
     this.queuePost(new PreviewPost('REFRESH'))
   }
 
@@ -574,6 +609,9 @@ export struct VeraPreview {
   private posting: boolean = false
   private admissionBlocked: boolean = false
   private waiters: PreviewWaiter[] = []
+  private tickerFlushRetries: Map<string, string> = new Map<string, string>()
+  private tickerFlushing: Map<string, string> = new Map<string, string>()
+  private tickerFlushGeneration: number = 0
   private flushFailure: Error | null = null
   private effectsBinding: HostEffectsBinding | null = null
   private traceOwner: Object = new Object()
@@ -607,11 +645,6 @@ export struct VeraPreview {
    */
   private disposed: boolean = false
   private effectGeneration: number = 0
-  // Live tickers, keyed by the program's own id for each: handle, interval and
-  // the moment of the last fire, so a handler can be told how long really passed.
-  private timers: Map<string, number> = new Map<string, number>()
-  private timerConfigs: Map<string, TimerConfig> = new Map<string, TimerConfig>()
-  private timerLastFire: Map<string, number> = new Map<string, number>()
   private spin: SpinAngle = new SpinAngle()
   private theme: LiveTheme = new LiveTheme()
   /**
@@ -724,7 +757,15 @@ export struct VeraPreview {
   private surfaceTimer: number = -1
   // Repaints the surfaces while a moving part plays on one with no frame loop of its own (a picture that only answers a touch).
   private partsTimer: number = -1
-  private lastFrameAt: number = 0
+  private foregroundGateHandle: ActorHandle | null = null
+  private foregroundGateValue: boolean = true
+  private lastFrameAt: number | undefined = undefined
+  private lastSurfaceSampleAt: number | undefined = undefined
+  private surfaceLoopGeneration: number = 0
+  private surfaceResumeGeneration: number = 0
+  private surfaceBackgroundAt: number | undefined = undefined
+  private surfaceBackgroundLoop: number = 0
+  private surfaceResumePending: boolean = false
   private surfaceLoopStartedAt: number | undefined = undefined
   /** Frames since the last VERA-SURFACE rate line, and the ms they spent in the program and painting, worst included. */
   private frameCount: number = 0
@@ -784,6 +825,8 @@ export struct VeraPreview {
     this.publicationVersion = null
     this.publicationAppId = ''
     this.pageHidden = this.destinationHidden
+    this.surfaceBackgroundAt = undefined
+    this.surfaceResumePending = false
     let missing: string[] = []
     for (let kind of catalogKinds()) {
       if (VeraPreview.RENDERED.indexOf(kind) < 0) { missing.push(kind) }
@@ -867,6 +910,7 @@ export struct VeraPreview {
         handle.appId !== previous.appId || !Number.isSafeInteger(handle.vmGeneration) ||
         handle.vmGeneration <= previous.vmGeneration || handle.vmGeneration >= Number.MAX_SAFE_INTEGER) { return }
     this.handle = handle
+    this.syncForegroundGate()
     this.flushFailure = new Error('Preview activation changed')
     this.posts = []
     this.invalidateEffects()
@@ -943,6 +987,7 @@ export struct VeraPreview {
         this.resumeFieldActions()
         this.resumePosts()
         if (this.effectsBridge !== null) { this.effectsBridge!.onMailboxWritable() }
+        this.retryTickerFlushes()
         this.syncEditGate()
       },
 
@@ -958,6 +1003,9 @@ export struct VeraPreview {
           this.awaitingReplacement = false
         }
         this.acceptActorHandle(handle)
+      },
+      (due: TickerDue): void => {
+        if (current()) { this.acceptTickerDue(due) }
       }
     )
   }
@@ -1081,6 +1129,7 @@ export struct VeraPreview {
       }
       if (this.pendingWorldProgram !== null) { this.commitWorldProgram(this.pendingWorldProgram!) }
       this.handle = next
+      this.onForegroundChanged()
       binding.bind(next)
       attachedAppId = next.appId
     } catch (e) {
@@ -1124,6 +1173,7 @@ export struct VeraPreview {
             console.error('VERA-RENDER conflict recovery failed: ' + (restoreError as Error).message)
           }
         }
+        this.syncForegroundGate()
         this.flushFailure = e as Error
         this.syncEditGate()
         if (this.handle !== null) {
@@ -1219,44 +1269,6 @@ export struct VeraPreview {
         this.syncEditGate()
       }
     })
-  }
-
-  /**
-   * Start, stop and re-time the program's tickers to match the frame just
-   * produced.
-   *
-   * Identity comes from the id the program chose, not from a node position: a
-   * conditional subtree shifts every later node, and a ticker that changed
-   * identity every frame would be cancelled and restarted forever.
-   *
-   * A running ticker is left strictly alone unless its interval changed --
-   * restarting it on each state change would reset its phase, so a one-second
-   * ticker under a stream of taps would never reach a full second.
-   */
-  private reconcileTimers(root: VeraUiNode | null): void {
-    let wanted = new Map<string, TimerConfig>()
-    if (root !== null) { this.collectTickers(root!, wanted) }
-
-    let live = Array.from(this.timers.keys())
-    for (let id of live) {
-      let want = wanted.get(id)
-      let current = this.timerConfigs.get(id)
-      if (want === undefined || current === undefined || want.interval !== current.interval) {
-        this.stopTimer(id)
-      }
-    }
-    let ids = Array.from(wanted.keys())
-    for (let id of ids) {
-      let config = wanted.get(id) as TimerConfig
-      // The config object is the running interval's lifetime token. Preserve it
-      // through ordinary redraws; stop/start creates a new token, even for the same ID.
-      if (this.timers.has(id)) {
-        let current = this.timerConfigs.get(id)
-        if (current !== undefined) { current.action = config.action }
-        continue
-      }
-      this.startTimer(id, config)
-    }
   }
 
   /**
@@ -1431,6 +1443,7 @@ export struct VeraPreview {
     if (this.destinationHidden) {
       if (!this.pageHidden) {
         this.pageHidden = true
+        this.surfaceResumePending = false
         this.stopSurfaceLoop()
         // The parts' repaint stops too; showing the page again repaints, which starts it again if anything still plays.
         this.stopPartsTimer()
@@ -1443,83 +1456,63 @@ export struct VeraPreview {
     }
   }
 
-  private collectTickers(node: VeraUiNode, wanted: Map<string, TimerConfig>, screen: string = ''): void {
-    let scope = node.kind === 'screen' ? node.screenId : screen
-    if (node.kind === 'ticker' && node.checked && node.minimum > 0 &&
-        node.tickerId.length > 0 && node.action.length > 0) {
-      let id = scope.length > 0 ? JSON.stringify([scope, node.tickerId]) : node.tickerId
-      wanted.set(id, new TimerConfig(node.minimum, node.action))
-    }
-    for (let child of node.children) { this.collectTickers(child, wanted, scope) }
+  private acceptTickerDue(due: TickerDue): void {
+    this.queueTickerFlush(due.tickerId, due.tickRequestId)
   }
 
-  private startTimer(id: string, config: TimerConfig): void {
-    let safe = config.interval < 16 ? 16 : config.interval
-    this.timerConfigs.set(id, config)
-    this.timerLastFire.set(id, Date.now())
-    let handle = setInterval(() => {
-      // A tick that arrives while the previous one is still running would
-      // re-enter the VM with a half-applied state.
-      // In the background the tick is skipped, not stopped: the time it last fired is kept, so the first tick after
-      // resume carries the whole gap, and the app does not write state while a card may be changing it.
-      if (this.disposed || this.transitioning || this.appForeground === false) {
-        if (this.appForeground === false) { StageTrace.emit(this.traceOwner, 'TICK_SKIPPED', { tickerId: id, reason: 'BACKGROUND' }) }
-        return
-      }
-      let current = this.timerConfigs.get(id)
-      if (current === undefined || current !== config) { return }
-      // Do not queue a tick while an IME composition is active: keep its elapsed time for the next deliverable tick.
-      for (let edit of this.fieldEdits.values()) {
-        if (edit.composing) {
-          StageTrace.emit(this.traceOwner, 'TICK_SKIPPED', { tickerId: id, reason: 'COMPOSING' })
-          return
+  private queueTickerFlush(tickerId: string, request: string): void {
+    let handle = this.handle
+    if (handle === null || this.disposed || this.transitioning || this.previewOnly) { return }
+    let flushing = this.tickerFlushing.has(tickerId)
+    this.tickerFlushRetries.delete(tickerId)
+    this.tickerFlushing.set(tickerId, request)
+    if (!flushing) { this.flushTicker(handle, tickerId, request) }
+  }
+
+  private flushTicker(handle: ActorHandle, tickerId: string, request: string): void {
+    let generation = this.tickerFlushGeneration
+    let subscriber = this.subscriberGeneration
+    let current = (): boolean => this.handle === handle && generation === this.tickerFlushGeneration &&
+      subscriber === this.subscriberGeneration && !this.disposed && !this.transitioning
+    let flush = async (): Promise<void> => {
+      if (!current()) { return }
+      let flushed = false
+      // An error reported before this tick must not block it (spec 6.5); one raised during the flush still does.
+      let earlier = this.flushFailure
+      try {
+        if (this.tickerFlushing.get(tickerId) === request) {
+          await this.flushPendingInputFor(handle.appId, earlier)
+          flushed = true
         }
-      }
-      // Fast tickers are frame-like. Let the 400-ms field debounce finish rather than committing on every tick;
-      // timerLastFire stays unchanged, so the next delivered tick carries the elapsed time accumulated while typing.
-      if (current.interval < SLOW_TICK_MS && this.fieldEdits.size > 0) {
-        StageTrace.emit(this.traceOwner, 'TICK_SKIPPED', { tickerId: id, reason: 'PENDING_EDIT' })
+      } catch (_) {}
+      if (!current()) { return }
+      let latest = this.tickerFlushing.get(tickerId)
+      if (latest !== undefined && latest !== request) {
+        this.flushTicker(handle, tickerId, latest)
         return
       }
-      let last = this.timerLastFire.get(id)
-      let now = Date.now()
-      let elapsed = last !== undefined ? now - (last as number) : safe
-      this.timerLastFire.set(id, now)
-      StageTrace.emit(this.traceOwner, 'TICK_DELIVERED', { tickerId: id, action: current.action,
-        class: current.interval >= SLOW_TICK_MS ? 'slow' : 'fast' })
-      if (current.interval >= SLOW_TICK_MS) {
-        this.dispatchTickerAction(id, current, numberPayload(Math.round(elapsed)))
-      } else {
-        let post = new PreviewPost('TICK')
-        post.tickerConfig = current
-        post.key = id
-        post.tick = { tickerId: id, action: current.action, elapsed: Math.round(elapsed) }
-        this.queuePost(post)
+      this.tickerFlushing.delete(tickerId)
+      if (flushed && this.flushFailure === earlier) {
+        let result = this.runtime.completeTickerFlush(handle, request)
+        if (result.status === 'BACKPRESSURE') { this.tickerFlushRetries.set(tickerId, request) }
       }
-    }, safe)
-    this.timers.set(id, handle)
+    }
+    Promise.resolve().then(flush)
   }
 
-  private dispatchTickerAction(id: string, config: TimerConfig, payload: InputPayload): void {
-    let next = this.captureFieldAction(config.action, payload)
-    next.traceKind = 'TICK'
-    next.tickerId = id
-    next.tickerConfig = config
-    this.enqueueFieldAction(next)
-  }
-
-  private stopTimer(id: string): void {
-    let handle = this.timers.get(id)
-    if (handle !== undefined) { clearInterval(handle as number) }
-    this.timers.delete(id)
-    this.timerConfigs.delete(id)
-    this.timerLastFire.delete(id)
+  private retryTickerFlushes(): void {
+    this.tickerFlushRetries.forEach((request: string, tickerId: string): void => {
+      this.tickerFlushRetries.delete(tickerId)
+      this.queueTickerFlush(tickerId, request)
+    })
   }
 
   private stopAllTimers(reason: string = 'RELEASE'): void {
     StageTrace.emit(this.traceOwner, 'TIMERS_STOPPED', { reason: reason })
+    this.tickerFlushGeneration++
+    this.tickerFlushRetries.clear()
+    this.tickerFlushing.clear()
     this.stopSurfaceLoop()
-    for (let id of Array.from(this.timers.keys())) { this.stopTimer(id) }
     if (this.spinTimer >= 0) { clearInterval(this.spinTimer); this.spinTimer = -1 }
     this.spinPeriod = 0
     if (this.motionTimer >= 0) { clearInterval(this.motionTimer); this.motionTimer = -1 }
@@ -1828,7 +1821,6 @@ export struct VeraPreview {
       this.reconcileFields()
       if (this.disposed) { rendered = true; return }
       this.revision += 1
-      this.reconcileTimers(this.previewOnly ? null : root)
       this.reconcileSpin(root)
       this.reconcileMotion()
       this.reconcileBackHandler(root)
@@ -2147,7 +2139,10 @@ export struct VeraPreview {
     if (this.surfaceSync !== null || this.surfaceTimer >= 0) { return }
     // The frame loop paints every surface each frame: the parts' own repaint would paint them a second time.
     this.stopPartsTimer()
-    this.lastFrameAt = 0
+    this.lastFrameAt = undefined
+    this.lastSurfaceSampleAt = undefined
+    this.surfaceResumePending = false
+    this.surfaceLoopGeneration++
     this.surfaceLoopStartedAt = Date.now()
     console.info('VERA-SURFACE loop start')
     this.frameReportAt = 0
@@ -2188,7 +2183,7 @@ export struct VeraPreview {
   }
 
   private surfaceFrame(): void {
-    if (this.disposed || this.transitioning || this.pageHidden || this.handle === null) {
+    if (this.disposed || this.transitioning || this.previewOnly || !this.appForeground || this.pageHidden || this.handle === null) {
       if (!this.disposed && this.pageHidden) { StageTrace.emit(this.traceOwner, 'SURFACE_SKIPPED', { reason: 'PAGE_HIDDEN' }) }
       return
     }
@@ -2200,9 +2195,9 @@ export struct VeraPreview {
       }
     }
     let now = Date.now()
-    let elapsed = this.lastFrameAt > 0 ? Math.min(SURFACE_MAX_ELAPSED_MS, Math.max(0, now - this.lastFrameAt)) : 16
-    this.lastFrameAt = now
-    this.tickWorlds(now, elapsed)
+    let elapsed = this.lastSurfaceSampleAt === undefined ? 16 : Math.max(0, now - this.lastSurfaceSampleAt!)
+    this.lastSurfaceSampleAt = now
+    this.tickWorlds(now, Math.min(SURFACE_FRAME_ELAPSED_CAP_MS, elapsed))
     let actions: string[] = []
     for (let node of this.liveSurfaces) {
       if (node.action.length > 0) { actions.push(node.action) }
@@ -2210,9 +2205,15 @@ export struct VeraPreview {
     let worldOnly = actions.length === 0
     let stopping = worldOnly && !this.pendingWorldStep && !this.worldsNeedFrames()
     let post = new PreviewPost('SURFACE_FRAME')
+    let resumeFrame = this.surfaceResumePending
+    let cap = resumeFrame ? SURFACE_RESUME_ELAPSED_CAP_MS : SURFACE_FRAME_ELAPSED_CAP_MS
     post.key = worldOnly ? 'world' : 'surface'
-    post.surface = { elapsed: elapsed, actions: actions, draws: worldOnly ? [] : this.surfaceDraws(),
-      loopStartedAt: this.surfaceLoopStartedAt, worldOnly: worldOnly, worldStopping: stopping }
+    post.surfaceAt = now
+    post.surfaceLoopGeneration = this.surfaceLoopGeneration
+    post.surfaceResumeGeneration = this.surfaceResumeGeneration
+    post.surface = { elapsed: Math.min(cap, elapsed), actions: actions, draws: worldOnly ? [] : this.surfaceDraws(),
+      loopStartedAt: this.surfaceLoopStartedAt, resumeFrame: resumeFrame || undefined,
+      worldOnly: worldOnly, worldStopping: stopping }
     this.surfaceLoopStartedAt = undefined
     this.queuePost(post)
     if (stopping) { this.stopSurfaceLoop() }
@@ -2920,8 +2921,6 @@ export struct VeraPreview {
     if (next.generation !== this.effectGeneration) { return 'program-generation' }
     if (this.disposed) { return 'disposed' }
     if (this.previewOnly) { return 'preview' }
-    if (next.tickerConfig !== null &&
-        (this.timerConfigs.get(next.tickerId) !== next.tickerConfig || next.action !== next.tickerConfig!.action)) { return 'ticker-stopped' }
     for (let i = 0; i < next.dependencies.length; i++) {
       if (next.dependencies[i].fieldCancellation !== next.dependencyCancellations[i]) { return 'field-edited' }
     }
@@ -2939,11 +2938,6 @@ export struct VeraPreview {
   private fieldActionCurrent(next: FieldAction): boolean {
     if (next.generation !== this.effectGeneration || this.transitioning || this.disposed || this.previewOnly) {
       StageTrace.emit(this.traceOwner, 'FIELD_ACTION_DROP', { action: next.action, reason: 'effectGeneration' })
-      return false
-    }
-    if (next.tickerConfig !== null &&
-        (this.timerConfigs.get(next.tickerId) !== next.tickerConfig || next.action !== next.tickerConfig!.action)) {
-      StageTrace.emit(this.traceOwner, 'FIELD_ACTION_DROP', { action: next.action, reason: 'tickerStopped' })
       return false
     }
     for (let i = 0; i < next.dependencies.length; i++) {
@@ -3105,9 +3099,7 @@ export struct VeraPreview {
     this.syncEditGate()
     let result: AdmissionResult
     try {
-      result = next.traceKind === 'TICK'
-        ? this.runtime.postTick(this.handle!, { tickerId: next.tickerId, action: next.action, elapsed: next.payload.num }, true)
-        : this.runtime.postInput(this.handle!, this.inputEvent(next))
+      result = this.runtime.postInput(this.handle!, this.inputEvent(next))
     } catch (e) {
       result = { status: 'REJECTED', reason: (e as Error).message }
     }
@@ -3164,26 +3156,36 @@ export struct VeraPreview {
   }
 
   private syncEditGate(): void {
-    let pending = this.fieldEdits.size > 0 || this.fieldActions.length > 0 || this.inFlight !== null ||
+    let uncommitted = this.fieldEdits.size > 0
+    let pending = uncommitted || this.fieldActions.length > 0 || this.inFlight !== null ||
       this.postingEffect || this.postEdits || this.posts.some((post: PreviewPost): boolean => post.kind === 'MOVE')
-    if (this.handle !== null) { this.runtime.notifyEdits(this.handle!, pending) }
-    if (this.flushFailure === null && (pending || this.posts.length > 0 || this.posting || this.postDrain || this.transitioning)) { return }
+    if (this.handle !== null) {
+      let composing = false
+      for (let edit of this.fieldEdits.values()) {
+        if (edit.composing) { composing = true; break }
+      }
+      this.runtime.notifyComposition(this.handle!, composing)
+      this.runtime.notifyEdits(this.handle!, { uncommitted: uncommitted, pending: pending })
+    }
+    let busy = pending || this.posts.length > 0 || this.posting || this.postDrain || this.transitioning
     let waiters = this.waiters
     this.waiters = []
     for (let waiter of waiters) {
-      if (waiter.generation !== this.acquireGeneration) { waiter.reject(new Error('Preview activation changed')) }
-      else if (this.flushFailure !== null) { waiter.reject(this.flushFailure!) }
+      let failed = this.flushFailure !== null && this.flushFailure !== waiter.tolerated
+      if (!failed && busy) { this.waiters.push(waiter) }
+      else if (waiter.generation !== this.acquireGeneration) { waiter.reject(new Error('Preview activation changed')) }
+      else if (failed) { waiter.reject(this.flushFailure!) }
       else { waiter.resolve() }
     }
   }
 
-  private flushPendingInputFor(appId: string): Promise<void> {
+  private flushPendingInputFor(appId: string, tolerated: Error | null = null): Promise<void> {
     if (appId !== this.frameAppId || this.handle === null || (!this.draining && this.disposed)) {
       return Promise.reject(new Error('Preview is not active'))
     }
-    if (this.flushFailure !== null) { return Promise.reject(this.flushFailure!) }
+    if (this.flushFailure !== null && this.flushFailure !== tolerated) { return Promise.reject(this.flushFailure!) }
     let promise = new Promise<void>((resolve, reject) => {
-      this.waiters.push(new PreviewWaiter(this.acquireGeneration, resolve, reject))
+      this.waiters.push(new PreviewWaiter(this.acquireGeneration, resolve, reject, tolerated))
     })
     for (let edit of this.fieldEdits.values()) { edit.commitRequested = true }
     this.flushFields()
@@ -3202,11 +3204,12 @@ export struct VeraPreview {
     post.segment = this.postSegment
     if (stopping) { this.postSegment++ }
     let last = this.posts[this.posts.length - 1]
-    if (last !== undefined && last.segment === post.segment && last.kind === post.kind && last.key === post.key &&
-        (post.kind !== 'TICK' || last.tickerConfig === post.tickerConfig)) {
-      if (post.kind === 'TICK' && last.tick !== null && post.tick !== null) { post.tick!.elapsed += last.tick!.elapsed }
+    if (last !== undefined && last.segment === post.segment && last.kind === post.kind && last.key === post.key) {
       if (post.kind === 'SURFACE_FRAME' && last.surface !== null && post.surface !== null) {
-        post.surface!.elapsed = Math.min(SURFACE_MAX_ELAPSED_MS, post.surface!.elapsed + last.surface!.elapsed)
+        let resumeFrame = post.surface!.resumeFrame === true || last.surface!.resumeFrame === true
+        let cap = resumeFrame ? SURFACE_RESUME_ELAPSED_CAP_MS : SURFACE_FRAME_ELAPSED_CAP_MS
+        post.surface!.resumeFrame = resumeFrame ? true : undefined
+        post.surface!.elapsed = Math.min(cap, post.surface!.elapsed + last.surface!.elapsed)
         if (post.surface!.loopStartedAt === undefined) { post.surface!.loopStartedAt = last.surface!.loopStartedAt }
       }
       if (post.kind === 'DRAW') {
@@ -3231,13 +3234,6 @@ export struct VeraPreview {
     try {
       while (this.posts.length > 0 && this.inFlight === null && !this.admissionBlocked && !this.transitioning && !this.disposed) {
         let post = this.posts[0]
-        // Fast ticks can wait behind a navigation input. Never deliver an old screen's interval to its replacement.
-        if (post.kind === 'TICK' && post.tickerConfig !== null &&
-            (this.timerConfigs.get(post.key) !== post.tickerConfig || post.tick!.action !== post.tickerConfig!.action)) {
-          this.posts.shift()
-          progressed = true
-          continue
-        }
         if (this.fieldActions.length > 0 && this.fieldActions[0].order < post.order) { break }
         if (post.kind === 'MOVE') {
           if (progressed) { break }
@@ -3255,8 +3251,16 @@ export struct VeraPreview {
         try {
           if (post.kind === 'VIEW') { result = this.runtime.requestView(this.handle!) }
           else if (post.kind === 'DRAW') { result = this.runtime.requestDraw(this.handle!, post.draws) }
-          else if (post.kind === 'TICK') { result = this.runtime.postTick(this.handle!, post.tick!, false) }
-          else if (post.kind === 'SURFACE_FRAME') { result = this.runtime.postSurfaceFrame(this.handle!, post.surface!) }
+          else if (post.kind === 'SURFACE_FRAME') {
+            let surface = post.surface!
+            if (surface.resumeFrame === true && (!this.surfaceResumePending ||
+                post.surfaceLoopGeneration !== this.surfaceLoopGeneration ||
+                post.surfaceResumeGeneration !== this.surfaceResumeGeneration)) {
+              surface.resumeFrame = undefined
+              surface.elapsed = Math.min(SURFACE_FRAME_ELAPSED_CAP_MS, surface.elapsed)
+            }
+            result = this.runtime.postSurfaceFrame(this.handle!, surface)
+          }
           else if (post.kind === 'MOVE') { result = this.runtime.postInput(this.handle!, this.inputEvent(post.action!)) }
           else { result = this.runtime.postRefresh(this.handle!, 'APP') }
         } catch (e) {
@@ -3264,6 +3268,13 @@ export struct VeraPreview {
         }
         if (postingGeneration !== this.effectGeneration) { progressed = false; break }
         if (result.status === 'BACKPRESSURE') { this.admissionBlocked = true; break }
+        if (post.surface !== null && post.surfaceLoopGeneration === this.surfaceLoopGeneration &&
+            (result.status === 'ACCEPTED' || result.status === 'COALESCED')) {
+          this.lastFrameAt = post.surfaceAt
+          if (post.surface!.resumeFrame === true && post.surfaceResumeGeneration === this.surfaceResumeGeneration) {
+            this.surfaceResumePending = false
+          }
+        }
         if (this.posts[0] === post) { this.posts.shift() }
         progressed = true
         if (result.status === 'REJECTED') { this.flushFailure = new Error(result.reason) }
