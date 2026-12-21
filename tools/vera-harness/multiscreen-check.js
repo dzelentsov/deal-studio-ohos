@@ -16,31 +16,48 @@ function back(state: AppState, value: number): AppState { return {screen: "a", c
 function increment(state: AppState, value: number): AppState { return {screen: state.screen, count: state.count + 1, text: state.text}; }
 function edit(state: AppState, value: string): AppState { return {screen: "b", count: state.count, text: value}; }
 function tick(state: AppState, value: number): AppState { return {screen: state.screen, count: state.count + 1, text: state.text}; }
-function screenA(state: AppState): ui.View { return ui.Screen("a", [ui.TextField("default", "Name", state.text, "edit"), ui.Button("primary", "Next", "go", 0, true),ui.Ticker("default","clock",33,true,"tick")]); }
-function screenB(state: AppState): ui.View { return ui.Screen("b", [ui.TextField("default", "Name", state.text, "edit"),ui.Button("primary", "Next", "go", 0, true),ui.Ticker("default","clock",33,true,"tick"),ui.BackHandler("back")]); }
-function view(state: AppState): ui.View { if (state.screen === "a") {return ui.AppTheme("clean","",[screenA(state),ui.Ticker("default","global-clock",33,true,"tick")]);} return ui.AppTheme("clean","",[screenB(state),ui.Ticker("default","global-clock",33,true,"tick")]); }`
+function screenA(state: AppState): ui.View { return ui.Screen("a", [ui.TextField("default", "Name", state.text, "edit"), ui.Button("primary", "Next", "go", 0, true),ui.Ticker("default","clock",33,true,"tick"),ui.Ticker("default","slow-clock",1000,true,"tick")]); }
+function screenB(state: AppState): ui.View { return ui.Screen("b", [ui.TextField("default", "Name", state.text, "edit"),ui.Button("primary", "Next", "go", 0, true),ui.Ticker("default","clock",33,true,"tick"),ui.Ticker("default","slow-clock",1000,true,"tick"),ui.BackHandler("back")]); }
+function view(state: AppState): ui.View {
+  if (state.screen === "a") { return ui.AppTheme("clean","",[screenA(state),ui.Ticker("default","global-clock",33,true,"tick"),ui.Ticker("default","global-slow-clock",1000,true,"tick")]); }
+  return ui.AppTheme("clean","",[screenB(state),ui.Ticker("default","global-clock",33,true,"tick"),ui.Ticker("default","global-slow-clock",1000,true,"tick")]);
+}`
 const compiled = C.compileVeraSource(src)
 const renderer = fs.readFileSync(path.join(sourceRoot, 'components/VeraPreview.ets'), 'utf8')
 const number = num => ({kind:'NUMBER', num, str:'', bool:false, phase:'', id:0, x:0, y:0})
 const stopped = [], started = [], cancelled = [], backSignals = []
-const runtime = new InProcessHost()
-const intervalCallbacks = []
-const {probe:p} = createPreview({runtime, HostOperationFailure, HostEffectsBridge, mocks:{
-  setInterval: callback => { intervalCallbacks.push(callback); return intervalCallbacks.length }, clearInterval() {}
-}})
-const realStartTimer = p.startTimer.bind(p)
+const {AppActor} = loadSource(path.join(sourceRoot, 'runtime/AppActor.ets'))
+const timers = new Map()
+let now = 0
+const tickerKey = id => 'ticker:' + id
+const actorEnv = {
+  now: () => now, random: () => 0.5,
+  startTimer(id, interval, callback) {
+    if (id.startsWith('ticker:')) started.push(id.slice('ticker:'.length))
+    timers.set(id, {interval, callback})
+  },
+  stopTimer(id) {
+    if (timers.delete(id) && id.startsWith('ticker:')) stopped.push(id.slice('ticker:'.length))
+  }
+}
+const runtime = new InProcessHost(undefined, (callbacks, record) => new AppActor(callbacks, record, runtime.stateServices, actorEnv))
+const {probe:p} = createPreview({runtime, HostOperationFailure, HostEffectsBridge})
 p.vbc2 = compiled.vbc2
 p.previewOnly = false
+p.appForeground = true
 p.onBackHandlerChanged = value => backSignals.push(value)
 const cancel = p.cancelField.bind(p)
 p.cancelField = node => { cancelled.push(node); cancel(node) }
-// Keep timer lifetime logic real, but do not let wall-clock callbacks fire during the test.
-p.startTimer = (id, config) => { started.push(id); p.timers.set(id, 1); p.timerConfigs.set(id, config) }
-p.stopTimer = id => { stopped.push(id); p.timers.delete(id); p.timerConfigs.delete(id); p.timerLastFire.delete(id) }
+function fire(id) {
+  const timer = timers.get(tickerKey(id))
+  assert(timer, `AppActor did not schedule ${id}`)
+  now += timer.interval
+  timer.callback()
+}
 async function settle() {
   for (let i = 0; i < 40; i++) {
     const operations = p.operations
-    await operations; await new Promise(resolve => setImmediate(resolve))
+    await operations; await runtime.whenIdle(); await new Promise(resolve => setImmediate(resolve))
     if (operations === p.operations && p.inFlight === null && !p.postDrain && p.posts.length === 0 && p.fieldActions.length === 0) {
       assert.equal(p.error, ''); return
     }
@@ -85,58 +102,71 @@ function pendingNavigationEdit() {
     assert.equal(p.isLiveNode(field), false); assert.equal(p.fieldActionCurrent(queued), false)
     assert.equal((await state()).fields.get('count').value, 1, 'switch preserves shared state')
     assert.deepEqual(backSignals, [true]); assert.equal(p.backHandlerAction, 'back')
-    assert.deepEqual(stopped, ['["a","clock"]'])
-    assert.deepEqual(started, ['["a","clock"]', 'global-clock', '["b","clock"]'])
+    assert.deepEqual(stopped, ['["a","clock"]', '["a","slow-clock"]'])
+    assert.deepEqual(started, ['["a","clock"]', '["a","slow-clock"]', 'global-clock', 'global-slow-clock',
+      '["b","clock"]', '["b","slow-clock"]'])
     await apply('back')
     assert.equal(p.backHandlerAction, ''); assert.deepEqual(backSignals, [true, false])
     assert.equal(p.fieldActionCurrent(queued), false, 'returning never resurrects stale controls')
-    const timerId = '["a","clock"]', timerConfig = p.timerConfigs.get(timerId)
-    const capturedTick = p.captureFieldAction('tick', number(1000))
-    capturedTick.tickerId = timerId; capturedTick.tickerConfig = timerConfig
+    const record = runtime.registry.get(p.handle.appId), tickers = record.actor.tickers.running
+    const slowId = '["a","slow-clock"]', slowTicker = tickers.get(slowId).ticker
     await apply('increment')
-    assert.equal(p.timerConfigs.get(timerId), timerConfig, 'ordinary redraw retains timer lifetime')
-    assert(p.fieldActionCurrent(capturedTick))
+    assert.equal(tickers.get(slowId).ticker, slowTicker, 'ordinary redraw retains timer lifetime')
+    assert(slowTicker.isCurrent())
     const before = (await state()).fields.get('count').value
-    pendingNavigationEdit(); p.dispatchTickerAction(timerId, timerConfig, number(1000)); await settle()
+    pendingNavigationEdit(); fire(slowId)
+    assert(record.mailbox.some(entry => entry.kind === 'TICK_FIRING' && entry.tickerFiring?.ticker === slowTicker && entry.key === slowId),
+      'actor timer enqueues a firing for the preview subscriber')
+    await settle()
     assert.equal((await state()).fields.get('screen').value, 'b')
     assert.equal((await state()).fields.get('count').value, before, 'outgoing tick cannot dispatch after a field navigates')
     assert.equal(p.fieldActions.length, 0)
     await apply('back')
-    assert.equal(p.fieldActionCurrent(capturedTick), false, 'same ticker ID starts a new lifetime')
+    assert.equal(slowTicker.isCurrent(), false, 'same ticker ID starts a new lifetime')
+    assert(tickers.get(slowId).ticker.isCurrent())
     pendingNavigationEdit(); p.dispatchFieldAction('tick', number(0)); await settle()
     assert.equal((await state()).fields.get('screen').value, 'b')
     assert.equal((await state()).fields.get('count').value, before + 1, 'application callback survives screen navigation')
     await apply('back')
-    const globalConfig = p.timerConfigs.get('global-clock')
-    pendingNavigationEdit(); p.dispatchTickerAction('global-clock', globalConfig, number(1000)); await settle()
-    assert.equal(p.timerConfigs.get('global-clock'), globalConfig)
+    const globalSlowId = 'global-slow-clock', globalSlowTicker = tickers.get(globalSlowId).ticker
+    pendingNavigationEdit(); fire(globalSlowId); await settle()
+    assert.equal((await state()).fields.get('screen').value, 'b')
+    assert.equal(tickers.get(globalSlowId).ticker, globalSlowTicker)
     assert.equal((await state()).fields.get('count').value, before + 2, 'application ticker survives screen navigation')
     await apply('back')
-    const fastConfig = {interval:33, action:'tick'}
-    p.stopTimer(timerId); realStartTimer(timerId, fastConfig)
-    p.admissionBlocked = true
-    p.dispatchFieldAction('go', number(0))
-    intervalCallbacks.at(-1)()
-    assert.equal(p.posts.length, 1, 'real fast timer callback queues a tick while navigation waits')
-    assert.equal(p.posts[0].tickerConfig, fastConfig)
+    const fastId = '["a","clock"]', fastTicker = tickers.get(fastId).ticker, oldCallback = timers.get(tickerKey(fastId)).callback
     const beforeFast = (await state()).fields.get('count').value
-    p.admissionBlocked = false; p.resumeFieldActions(); await settle()
-    assert.equal((await state()).fields.get('screen').value, 'b')
+    async function queueFastTick(id, ticker) {
+      const navigation = runtime.postInput(p.handle, p.inputEvent(p.captureFieldAction('go', number(0))))
+      assert.equal(navigation.status, 'ACCEPTED')
+      fire(id)
+      const firings = record.mailbox.filter(entry => entry.kind === 'HOT_TICK')
+      assert.equal(firings.length, 1, 'host queues the hot tick behind navigation')
+      assert.equal(firings[0].tickerFiring?.ticker, ticker)
+      assert.equal(firings[0].key, id)
+      await settle()
+      assert.equal((await state()).fields.get('screen').value, 'b')
+      assert.equal(p.posts.length, 0, 'hot ticks do not enter the preview post queue')
+    }
+    await queueFastTick(fastId, fastTicker)
     assert.equal((await state()).fields.get('count').value, beforeFast, 'queued fast tick is dropped after screen exit')
-    assert.equal(p.posts.length, 0)
     await apply('back')
-    assert.notEqual(p.timerConfigs.get(timerId), fastConfig, 'return starts a new ticker lifetime')
-    intervalCallbacks.at(-1)(); await settle()
+    assert.equal(fastTicker.isCurrent(), false, 'return starts a new ticker lifetime')
+    assert(tickers.get(fastId).ticker.isCurrent())
+    now += fastTicker.interval; oldCallback()
+    assert.equal(record.mailbox.length, 0, 'an old callback does not enqueue a firing for a new lifetime')
+    await settle()
     assert.equal((await state()).fields.get('count').value, beforeFast, 'old interval callback cannot revive on return')
-    p.stopTimer('global-clock'); realStartTimer('global-clock', fastConfig)
-    p.admissionBlocked = true; p.dispatchFieldAction('go', number(0)); intervalCallbacks.at(-1)()
-    assert.equal(p.posts.length, 1); assert.equal(p.posts[0].key, 'global-clock')
-    assert.equal(p.posts[0].tickerConfig, p.timerConfigs.get('global-clock'))
-    p.admissionBlocked = false; p.resumeFieldActions(); await settle()
+    const globalFastId = 'global-clock', globalFastTicker = tickers.get(globalFastId).ticker
+    await queueFastTick(globalFastId, globalFastTicker)
+    assert.equal(tickers.get(globalFastId).ticker, globalFastTicker)
     assert.equal((await state()).fields.get('count').value, beforeFast + 1, 'global fast tick survives navigation')
     assert.match(renderer, /ForEach\(\[node.screenId\]/)
     assert.match(renderer, /rootScroller.scrollTo\(\{ xOffset: 0, yOffset: 0 \}\)/)
     assert.equal(loadVera('VeraSmoke').smokeRun(compiled), '')
     console.log('multiscreen-check: actor-backed shared state, native identity, stale controls/tickers, surface teardown and callbacks: ok')
-  } finally { p.aboutToDisappear(); await settle() }
+  } finally {
+    try { p.aboutToDisappear(); await settle() }
+    finally { await runtime.dispose() }
+  }
 })().catch(error => { console.error(error); process.exitCode = 1 })

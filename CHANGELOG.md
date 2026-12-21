@@ -1,6 +1,13 @@
 # Changelog
 
-## Worker Thread backend: Stage 2 ΓÇö Steps 0ΓÇô1 implemented
+## Worker Thread backend: Stage 2 — Step 2 tickers and surface timing
+
+- Moved ticker scheduling and elapsed tracking from `VeraPreview` to `AppActor`. Fast ticks coalesce without flushing input; slow ticks wait for pending input to flush before delivery.
+- `InProcessHost` now receives background, composition, and edit state from the UI to gate tickers. Hiding a page stops only the surface loop, not the tickers.
+- D-3: recaptured the existing surface-gates scenario in `tools/vera-harness/baselines/orchestration.json`. It now records `RESUME_STATE_RELOAD` followed by two surface frames. The harness asserts that after a 1,500 ms app-background gap, the first frame receives 1,000 ms of elapsed time and the next frame, after another 1,500 ms, receives the ordinary 100 ms cap. The elapsed values are harness assertions, not normalized trace timestamps.
+- The recapture also reflects `TICK_DUE` → `TICK_FLUSHED` → `TICK_DELIVERED` for slow tickers and `TIMERS_STOPPED` with reason `DISAPPEAR` on preview teardown. All other orchestration scenarios are unchanged.
+
+## Worker Thread backend: Stage 2 — Steps 0—1 implemented
 
 - Step 0: captured the golden VM (`baselines/golden-vm.json`) and orchestration (`baselines/orchestration.json`) traces as the regression reference; both baseline tools now allow writes only under `tools/vera-harness/baselines/` and still reject other harness paths.
 - Step 1: extracted `ExecutionHost`, `ActorPorts`, `ActorEnv` and `UiFrame`; `InProcessHost` now conforms to `ExecutionHost`, and `AcquireOptions.mayGoLive` carries the router hint. `StateStorage` is the existing `StateStoragePort`, and `HostPolicy.maxMessageBytes` (256 KiB) was added.
