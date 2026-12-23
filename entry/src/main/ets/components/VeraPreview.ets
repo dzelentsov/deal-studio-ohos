@@ -455,6 +455,7 @@ export struct VeraPreview {
         this.surfaceBackgroundLoop = this.surfaceLoopGeneration
         this.surfaceResumeGeneration++
         this.surfaceResumePending = false
+        this.surfaceResumeSince = undefined
         this.postSegment++
         this.posts = this.posts.filter((post: PreviewPost): boolean => {
           if (post.surface === null || post.surface!.worldStopping === true) { return true }
@@ -470,6 +471,7 @@ export struct VeraPreview {
           this.surfaceBackgroundLoop === this.surfaceLoopGeneration && (this.surfaceSync !== null || this.surfaceTimer >= 0)) {
         this.surfaceResumePending = true
         if (this.lastSurfaceSampleAt === undefined) { this.lastSurfaceSampleAt = this.surfaceBackgroundAt! }
+        this.surfaceResumeSince = this.lastSurfaceSampleAt
       }
       this.surfaceBackgroundAt = undefined
     }
@@ -766,6 +768,11 @@ export struct VeraPreview {
   private surfaceBackgroundAt: number | undefined = undefined
   private surfaceBackgroundLoop: number = 0
   private surfaceResumePending: boolean = false
+  /**
+   * Sample time the D-3 allowance counts from. Kept until the barrier confirms that a resume frame ran: a state
+   * reload renews the handle, restarts the loop and drops frames that had not run.
+   */
+  private surfaceResumeSince: number | undefined = undefined
   private surfaceLoopStartedAt: number | undefined = undefined
   /** Frames since the last VERA-SURFACE rate line, and the ms they spent in the program and painting, worst included. */
   private frameCount: number = 0
@@ -827,6 +834,7 @@ export struct VeraPreview {
     this.pageHidden = this.destinationHidden
     this.surfaceBackgroundAt = undefined
     this.surfaceResumePending = false
+    this.surfaceResumeSince = undefined
     let missing: string[] = []
     for (let kind of catalogKinds()) {
       if (VeraPreview.RENDERED.indexOf(kind) < 0) { missing.push(kind) }
@@ -916,7 +924,7 @@ export struct VeraPreview {
     this.invalidateEffects()
     this.numberDraft.clear()
     this.numberEpoch++
-    this.stopAllTimers('REPLACE')
+    this.stopAllTimers('REPLACE', false)
     this.worldEvents = []
     this.worldEventNodes = []
     this.observedErrors.clear()
@@ -950,7 +958,7 @@ export struct VeraPreview {
         this.viewError = viewFailure ? message : ''
         if (!this.disposed) {
           this.error = message
-          if (kind.toUpperCase() !== 'INIT' && !viewFailure) { this.stopAllTimers('TRAP') }
+          if (kind.toUpperCase() !== 'INIT' && !viewFailure) { this.stopAllTimers('TRAP', false) }
         }
         if (!viewFailure) { this.flushFailure = new Error(message) }
         this.completeInput()
@@ -1256,6 +1264,8 @@ export struct VeraPreview {
     this.flushFailure = new Error('Preview activation changed')
     this.posts = []
     this.invalidateEffects()
+    this.surfaceResumePending = false
+    this.surfaceResumeSince = undefined
     this.stopAllTimers('REPLACE')
     this.syncEditGate()
     let options = this.actorOptions()
@@ -1444,6 +1454,7 @@ export struct VeraPreview {
       if (!this.pageHidden) {
         this.pageHidden = true
         this.surfaceResumePending = false
+        this.surfaceResumeSince = undefined
         this.stopSurfaceLoop()
         // The parts' repaint stops too; showing the page again repaints, which starts it again if anything still plays.
         this.stopPartsTimer()
@@ -1507,12 +1518,15 @@ export struct VeraPreview {
     })
   }
 
-  private stopAllTimers(reason: string = 'RELEASE'): void {
+  /** stopActorTickers is false where the actor manages its own tickers: its errors and generation changes. */
+  private stopAllTimers(reason: string = 'RELEASE', stopActorTickers: boolean = true): void {
     StageTrace.emit(this.traceOwner, 'TIMERS_STOPPED', { reason: reason })
     this.tickerFlushGeneration++
     this.tickerFlushRetries.clear()
     this.tickerFlushing.clear()
     this.stopSurfaceLoop()
+    // On disappear the final field flush still renders; hold, so that render does not restart the tickers.
+    if (stopActorTickers && this.handle !== null) { this.runtime.stopTickers(this.handle!, reason === 'DISAPPEAR') }
     if (this.spinTimer >= 0) { clearInterval(this.spinTimer); this.spinTimer = -1 }
     this.spinPeriod = 0
     if (this.motionTimer >= 0) { clearInterval(this.motionTimer); this.motionTimer = -1 }
@@ -2140,8 +2154,8 @@ export struct VeraPreview {
     // The frame loop paints every surface each frame: the parts' own repaint would paint them a second time.
     this.stopPartsTimer()
     this.lastFrameAt = undefined
-    this.lastSurfaceSampleAt = undefined
-    this.surfaceResumePending = false
+    this.lastSurfaceSampleAt = this.surfaceResumeSince
+    this.surfaceResumePending = this.surfaceResumeSince !== undefined
     this.surfaceLoopGeneration++
     this.surfaceLoopStartedAt = Date.now()
     console.info('VERA-SURFACE loop start')
@@ -3273,6 +3287,8 @@ export struct VeraPreview {
           this.lastFrameAt = post.surfaceAt
           if (post.surface!.resumeFrame === true && post.surfaceResumeGeneration === this.surfaceResumeGeneration) {
             this.surfaceResumePending = false
+            // PREVIEW has no barrier and no state to reload.
+            if (this.activeOptions.mode === 'PREVIEW') { this.surfaceResumeSince = undefined }
           }
         }
         if (this.posts[0] === post) { this.posts.shift() }
@@ -3296,6 +3312,8 @@ export struct VeraPreview {
         if (generation !== this.effectGeneration || this.handle !== handle) { return }
         this.postDrain = false
         this.postEdits = false
+        // Every accepted post has run on this handle, so an accepted resume frame is applied.
+        if (!this.surfaceResumePending) { this.surfaceResumeSince = undefined }
         this.syncEditGate()
         this.scheduleFieldActions()
       }, (error: Error): void => {
