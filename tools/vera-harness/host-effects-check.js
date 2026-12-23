@@ -237,9 +237,9 @@ function input(handle, action, value = 0, kind = 'HANDLER') {
 }
 function harness(options = {}) {
   const { AppActor } = runtime('AppActor')
-  const host = createHost(InProcessHost, () => now, (callbacks, owner) => {
+  const host = createHost(InProcessHost, () => now, (ports, hooks, traceOwner) => {
     const { ProjectStoreStateServices } = runtime('ProjectStoreStateServices')
-    const actor = new AppActor(callbacks, owner, new ProjectStoreStateServices())
+    const actor = new AppActor(ports, hooks, traceOwner, new ProjectStoreStateServices())
     return new Proxy(actor, { get(target, key) {
       if (key === 'dispatch') return (...args) => {
         const barrier = p.turnBarrier

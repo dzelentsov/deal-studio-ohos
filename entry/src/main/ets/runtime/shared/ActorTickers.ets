@@ -9,6 +9,8 @@ export class TickerGates {
   paused: boolean = false
   composing: boolean = false
   editsUncommitted: boolean = false
+  /** The lease is being torn down: a view must not rebuild the table. */
+  held: boolean = false
 }
 
 /** What the ticker table needs from the AppActor that owns it. No host types. */
@@ -71,9 +73,9 @@ export class ActorTickers {
   private hooks: ActorTickerHooks
   private running: Map<string, RunningTicker> = new Map<string, RunningTicker>()
   private flushes: Map<string, PendingTickFlush> = new Map<string, PendingTickFlush>()
-  private uiLeaseId: string = ''
+  /** UI leases of the subscriber that can run tickers; a lease's flags count only while it is listed. */
+  private uiLeases: string[] = []
   private leaseGates: Map<string, TickerGates> = new Map<string, TickerGates>()
-  private defaultGates: TickerGates = new TickerGates()
 
   constructor(env: ActorEnv, traceOwner: Object, hooks: ActorTickerHooks) {
     this.env = env
@@ -81,16 +83,23 @@ export class ActorTickers {
     this.hooks = hooks
   }
 
-  attachUi(leaseId: string): void {
-    if (leaseId === this.uiLeaseId) { return }
-    this.cancelFlushes()
-    this.uiLeaseId = leaseId
-    if (leaseId.length === 0) { this.stop() }
+  attachUi(leaseIds: string[]): void {
+    if (this.uiLeases.some((id: string): boolean => leaseIds.indexOf(id) < 0)) { this.cancelFlushes() }
+    this.uiLeases = leaseIds.slice()
+    if (this.uiLeases.length === 0 || this.allHeld()) { this.stop() }
   }
 
-  ownsUi(leaseId: string): boolean { return leaseId.length > 0 && leaseId === this.uiLeaseId }
+  isUi(leaseId: string): boolean { return this.uiLeases.indexOf(leaseId) >= 0 }
+
+  /** Teardown holds the table only once no attached lease still wants it. */
+  allHeld(): boolean {
+    return this.uiLeases.length > 0 &&
+      this.uiLeases.every((id: string): boolean => this.leaseGates.get(id)?.held === true)
+  }
 
   forgetUi(leaseId: string): void { this.leaseGates.delete(leaseId) }
+
+  hold(leaseId: string): void { this.gatesFor(leaseId).held = true }
 
   private gatesFor(leaseId: string): TickerGates {
     let gates = this.leaseGates.get(leaseId)
@@ -116,19 +125,20 @@ export class ActorTickers {
   }
 
   adoptUi(source: ActorTickers): void {
-    this.attachUi(source.uiLeaseId)
     this.leaseGates.clear()
     source.leaseGates.forEach((gates: TickerGates, leaseId: string): void => {
       let copy = this.gatesFor(leaseId)
       copy.paused = gates.paused
       copy.composing = gates.composing
       copy.editsUncommitted = gates.editsUncommitted
+      copy.held = gates.held
     })
+    this.attachUi(source.uiLeases)
   }
 
   /** Called after each successful view, before the frame leaves the actor. */
   reconcile(view: VeraUiNode | null): void {
-    if (!this.hooks.alive() || this.uiLeaseId.length === 0) { return }
+    if (!this.hooks.alive() || this.uiLeases.length === 0 || this.allHeld()) { return }
     let wanted = new Map<string, VeraUiNode>()
     if (view !== null) { this.collect(view, wanted) }
     this.running.forEach((running: RunningTicker, id: string): void => {
@@ -153,7 +163,7 @@ export class ActorTickers {
 
   /** A HOT_PATH or FLUSH_AWARE firing reached the head of the mailbox. */
   runFiring(firing: TickerFiring): void | Promise<void> {
-    if (this.uiLeaseId.length === 0 || !firing.ticker.isCurrent() || !this.allowed(firing.ticker, firing.hot)) { return }
+    if (this.uiLeases.length === 0 || !firing.ticker.isCurrent() || !this.allowed(firing.ticker, firing.hot)) { return }
     if (firing.hot) { return this.deliver(firing, true) }
     this.issue(firing)
   }
@@ -224,10 +234,18 @@ export class ActorTickers {
     this.hooks.enqueue(firing)
   }
 
+  private reported(flag: (gates: TickerGates) => boolean): boolean {
+    return this.uiLeases.some((id: string): boolean => {
+      let gates = this.leaseGates.get(id)
+      return gates !== undefined && flag(gates)
+    })
+  }
+
   private allowed(ticker: ActorTicker, hot: boolean): boolean {
-    let flags = this.leaseGates.get(this.uiLeaseId) ?? this.defaultGates
-    let reason = flags.paused ? 'BACKGROUND' : flags.composing ? 'COMPOSING' :
-      hot && flags.editsUncommitted ? 'PENDING_EDIT' : ''
+    // Any attached lease can report a condition, as with the host's pending-edits save gate.
+    let reason = this.reported((gates: TickerGates): boolean => gates.paused) ? 'BACKGROUND' :
+      this.reported((gates: TickerGates): boolean => gates.composing) ? 'COMPOSING' :
+      hot && this.reported((gates: TickerGates): boolean => gates.editsUncommitted) ? 'PENDING_EDIT' : ''
     if (reason.length === 0) { return true }
     StageTrace.emit(this.traceOwner, 'TICK_SKIPPED', { tickerId: ticker.tickerId, reason: reason })
     return false

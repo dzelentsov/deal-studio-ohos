@@ -1,13 +1,12 @@
-import type { AppActorCallbacks } from './AppActor'
 import type { ProjectStateRecoveryOwner } from '../vera/ProjectStateMigration'
 import type { AcquireOptions, ActorHandle, AppSubscriber, DrawRequest, InputEvent,
   ProgramRef, SurfaceFrameEvent, UiFrame } from './shared/Messages'
 import type { WidgetEventChain } from './host/WidgetChains'
 import type { HostActor } from './shared/HostActor'
-import type { ActorTicker, TickerFiring } from './shared/ActorPorts'
+import type { ActorHooks, ActorPorts, ActorTicker, TickerFiring } from './shared/ActorPorts'
 import type { HostPublicationFence } from './HostPublication'
 
-export type HostActorFactory = (callbacks: AppActorCallbacks, traceOwner: Object) => HostActor
+export type HostActorFactory = (ports: ActorPorts, hooks: ActorHooks, traceOwner: Object) => HostActor
 
 export class PendingEffect {
   handler: string = ''

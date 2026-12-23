@@ -45,7 +45,8 @@ const ALLOWED_PLATFORM_IMPORTS = new Set([
   '@kit.CoreFileKit',
   '@kit.CryptoArchitectureKit',
   '@kit.PerformanceAnalysisKit',
-  '@ohos.fileio'
+  '@ohos.fileio',
+  '@ohos.worker'
 ])
 
 // These are host/UI implementations or render-pipeline modules, not Actor/VM
@@ -82,6 +83,7 @@ const FORBIDDEN_PLATFORM_RULES = [
 // Future Worker runtime dependency roots. Keep the list explicit: if a new
 // Worker-owned subsystem is introduced, add its entry module here deliberately.
 const WORKER_ROOTS = [
+  'runtime/worker/WorkerEntry.ets',
   'runtime/AppActor.ets',
   'runtime/StateManager.ets',
   'runtime/StateIo.ets',

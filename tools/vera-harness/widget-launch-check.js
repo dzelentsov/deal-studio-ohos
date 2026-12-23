@@ -81,7 +81,8 @@ function fixture(options = {}) {
       };
       return runtimeHost;
     } } },
-    '@kit.PerformanceAnalysisKit': { hilog: { info() {}, warn() {}, error(...args) { errors.push(args); } } },
+    '../runtime/WorkerSlot': { WorkerSlot: options.workerSlot },
+    '@kit.PerformanceAnalysisKit': { hilog: { info: options.onInfo || (() => {}), warn() {}, error(...args) { errors.push(args); } } },
     '../components/LaunchTrust': loadSource(path.join(sourceRoot, 'components/LaunchTrust.ets')),
     '../runtime/trace/StageTrace': options.trace || loadSource(path.join(sourceRoot, 'runtime/trace/StageTrace.ets')),
     '../vera/AppNavigation': navigation,

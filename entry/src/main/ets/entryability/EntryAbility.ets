@@ -30,6 +30,7 @@ import { setFloorGainOverride } from '../vera/VeraLook3D'
 import { startedByApp, presentDevParameters, describeCaller } from '../components/LaunchTrust'
 import { StageTrace, StateLifecycleDiag } from '../runtime/trace/StageTrace'
 import { InProcessHost } from '../runtime/InProcessHost'
+import { WorkerSlot } from '../runtime/WorkerSlot'
 import { widgetBackground, WidgetBackgroundGrant, BackgroundEvent, BackgroundOutcome } from '../runtime/WidgetBackground'
 import { initLocalModel, localModelPresent, downloadLocalModel, releaseLocalModel } from '../vera/LocalModel'
 import { loadLocalModelConfig } from '../vera/LocalModelConfig'
@@ -66,6 +67,8 @@ export default class EntryAbility extends UIAbility {
   private uiInitialized: boolean = false
   private initialCallBackgroundPending: boolean = false
   private runtimeMaintenanceInitialized: boolean = false
+  private workerProbe: WorkerSlot | null = null
+  private workerProbeEpoch: number = 0
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, 'VERA', 'EntryAbility onCreate')
@@ -254,6 +257,7 @@ export default class EntryAbility extends UIAbility {
     this.extractProof(want)
     this.extractWorldFloorGain(want)
     this.extractTrace(want)
+    this.extractWorkerProbe(want)
     let codewriterRelay = (want.parameters as Record<string, Object>)['codewriterBenchmarks']
     if (typeof codewriterRelay === 'string') {
       runCodewriterBenchmarksDevice(codewriterRelay, this.context.resourceManager).catch((e: Error): void => {
@@ -269,6 +273,39 @@ export default class EntryAbility extends UIAbility {
     const trace = (want.parameters as Record<string, Object>)['stageTrace']
     if (typeof trace !== 'string' || trace.trim().length === 0) { return }
     if (trace === '1' || trace === '0') { StageTrace.configure(trace === '1') }
+  }
+
+  private extractWorkerProbe(want: Want): void {
+    const requested = (want.parameters as Record<string, Object>)['veraWorkerProbe']
+    if (requested !== '1' || this.workerProbe !== null) { return }
+    const epoch = ++this.workerProbeEpoch
+    let ready = false
+    let faulted = false
+    const slot = new WorkerSlot(epoch, epoch, { baseDir: this.context.cacheDir }, {
+      onReady: (): void => {
+        ready = true
+        this.workerProbe?.terminate()
+      },
+      onTerminated: (code: number): void => {
+        this.workerProbe = null
+        if (faulted) { return }
+        if (ready && code === 0) {
+          hilog.info(DOMAIN, 'VERA', 'VERA-WORKER-PROBE PASS: default URL, READY_WORKER, clean onexit')
+        } else {
+          hilog.error(DOMAIN, 'VERA', 'VERA-WORKER-PROBE FAIL: onexit code=%{public}d', code)
+        }
+      },
+      onFault: (reason: string): void => {
+        faulted = true
+        hilog.error(DOMAIN, 'VERA', 'VERA-WORKER-PROBE FAIL: %{public}s', reason)
+        if (this.workerProbe?.state() === 'TERMINATED') { this.workerProbe = null }
+      },
+      onStuck: (): void => {
+        faulted = true
+        hilog.error(DOMAIN, 'VERA', 'VERA-WORKER-PROBE FAIL: no onexit')
+      }
+    })
+    this.workerProbe = slot
   }
 
   /**
@@ -906,6 +943,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.workerProbe?.terminate()
+    this.workerProbe = null
     this.widgetActionCleanup?.()
     this.widgetActionCleanup = null
     if (this.vmSafetyLaunchMode !== 'normal') {

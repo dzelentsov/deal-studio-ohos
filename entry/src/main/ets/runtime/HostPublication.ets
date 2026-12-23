@@ -1,4 +1,4 @@
-import type { AppActorTurnVersion } from './AppActor'
+import type { ActorVersion } from './shared/ActorPorts'
 import type { AppSubscriber, DrawRequest, EffectRequest, FrameEnvelope, HostStateVersion,
   RevisionedEffectRequest, UiFrame, RuntimeMode, SceneDraw, StateSnapshotEnvelope } from './shared/Messages'
 import type { VeraUiNode } from '../vera/VeraUi'
@@ -145,7 +145,7 @@ export class HostPublication {
 
   constructor(port: HostPublicationPort) { this.port = port }
 
-  hostVersion(record: ActorRecord, version?: AppActorTurnVersion): HostStateVersion {
+  hostVersion(record: ActorRecord, version?: ActorVersion): HostStateVersion {
     let result: HostStateVersion = version === undefined ?
       { runtimeMode: record.options.mode, vmGeneration: record.vmGeneration, stateRevision: record.stateRevision } :
       { runtimeMode: version.mode, vmGeneration: version.vmGeneration, stateRevision: version.stateRevision }

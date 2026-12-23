@@ -305,16 +305,18 @@ function probe({ onError, diagnostics = false } = {}) {
       error('VIEW', 'View error: ' + e.message, false)
     }
   }
-  actor = new AppActor({
-    render,
-    snapshot(encoded) {
+  const ports = {
+    requestFrame(reveal) { return render(true, reveal) },
+    emitVersion() {},
+    emitStateSnapshot(encoded) {
       assert.equal(typeof encoded, 'string')
       stateOf(encoded)
       snapshots.push(encoded)
       events.push({ type: 'snapshot', encoded })
     },
-    saved(projectId) { events.push({ type: 'saved', projectId }) },
-    effects(batch) {
+    emitDurable() {},
+    emitSaved(projectId) { events.push({ type: 'saved', projectId }) },
+    emitEffects(batch) {
       for (const item of batch) {
         const request = { type: 'effect', id: item.id, kind: item.kind, target: item.rawTarget,
           params: [...item.values], handler: item.resultHandler, mode: item.rawMode }
@@ -322,11 +324,15 @@ function probe({ onError, diagnostics = false } = {}) {
         events.push(request)
       }
     },
-    error(kind, message) {
+    emitError(kind, message) {
       error(kind, message, kind !== 'INIT' && !(kind === 'state' && message === 'STATE_RECOVERY'))
       if (onError) onError(kind, message, actor)
-    }
-  }, events, new ProjectStoreStateServices())
+    },
+    enqueueTickerFiring() {},
+    emitTickerDue() {}
+  }
+  const hooks = { identity: () => '', generation: () => 1, recoveryOwner() {} }
+  actor = new AppActor(ports, hooks, events, new ProjectStoreStateServices())
   StageTrace.configure(true, record => {
     if (diagnostics) events.push({ type: 'diagnostic', event: record.event, attributes: record.attributes })
     if (record.event === 'EXECUTE') events.push({ type: 'execute', entry: record.attributes.entry })

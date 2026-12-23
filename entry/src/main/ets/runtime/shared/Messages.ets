@@ -1,5 +1,6 @@
 import { WorldSpec } from '../../vera/VeraScene'
 import type { TickerDue } from './ActorPorts'
+import type { HostPolicy } from '../HostPolicy'
 
 export interface ProgramRef {
   vbc2: string
@@ -20,6 +21,49 @@ export interface ActorHandle {
   appId: string
   vmGeneration: number
   leaseId: string
+}
+
+/**
+ * Slot handshake of §5.2. Callbacks are bound to (slotId, workerEpoch) by WorkerSlot, so the messages carry
+ * those fields only in INIT (to reject a HELLO/INIT mix-up) and never need them on the wire afterwards.
+ */
+export interface WorkerHello {
+  type: 'HELLO'
+  protocol: number
+}
+
+export interface WorkerInit {
+  type: 'INIT'
+  slotId: number
+  workerEpoch: number
+  baseDir: string
+  /** Host Policy now; the 1B ADR parameters join this DTO with the StateIoDirect path (§5.2). */
+  policy: HostPolicy
+  /** Reserved and disabled (§5.2). */
+  sharedImmutable: boolean
+  /** Never set by the production entry. */
+  testMode: boolean
+}
+
+export interface WorkerReady {
+  type: 'READY_WORKER'
+  protocol: number
+}
+
+export interface WorkerMessageError {
+  type: 'WORKER_MESSAGE_ERROR'
+}
+
+/** Test-only controls, honoured only when INIT.testMode is true (§16.4 probe hooks). */
+export interface WorkerTestEcho {
+  type: 'TEST_ECHO'
+  id: number
+  payload: string
+}
+
+/** Spins synchronously in the Worker; P-1 probe. The Node harness models no-onexit instead of running this. */
+export interface WorkerTestStuck {
+  type: 'TEST_STUCK'
 }
 
 export interface DrawRequest {
