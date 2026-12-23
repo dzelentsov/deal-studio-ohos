@@ -1,4 +1,4 @@
-import { AppActor, AppActorCallbacks, AppActorCheckpoint, AppActorTurnError, AppActorTurnVersion } from './AppActor'
+import { AppActor, AppActorCheckpoint, AppActorTurnError } from './AppActor'
 import { store } from '../vera/ProjectStore'
 import { ProjectStoreStateServices } from './ProjectStoreStateServices'
 import { scheduleCardRefresh } from '../vera/FormUpdater'
@@ -28,7 +28,7 @@ import { ActorRecord, HostLease, MailboxEntry, PendingEffect } from './HostRecor
 import { SURFACE_FRAME_ELAPSED_CAP_MS, SURFACE_RESUME_ELAPSED_CAP_MS } from './HostPolicy'
 import type { HostActor } from './shared/HostActor'
 import { RealActorEnv } from './shared/ActorEnv'
-import type { ActorTickerPort, TickerDue, TickerFiring } from './shared/ActorPorts'
+import type { ActorHooks, ActorPorts, ActorVersion, TickerDue, TickerFiring } from './shared/ActorPorts'
 import type { HostActorFactory } from './HostRecords'
 import { HostPublication, makeRevisionedEffect, makeStateSnapshot, publicationCounter } from './HostPublication'
 import type { HostPublicationPort } from './HostPublication'
@@ -82,18 +82,6 @@ class HostStateRecoveryBarrier implements ProjectStateRecoveryBarrier {
   release(): void {}
 }
 
-class InProcessTickerPort implements ActorTickerPort {
-  private readonly deliver: (due: TickerDue) => void
-
-  constructor(deliver: (due: TickerDue) => void) {
-    this.deliver = deliver
-  }
-
-  emitTickerDue(due: TickerDue): void {
-    this.deliver(due)
-  }
-}
-
 export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
   private static instance: InProcessHost | null = null
   private now: () => number
@@ -105,6 +93,8 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
   private nextLease: number = 0
   private draining: boolean = false
   private drainTimer: number = -1
+  /** Tests only (synchrony audit, plan step 1): no post* runs a turn before returning, as on WorkerHost. */
+  private readonly forceQueued: boolean
   private disposed: boolean = false
   private disposeResolve: (() => void) | null = null
   private disposeReject: ((error: Error) => void) | null = null
@@ -128,7 +118,9 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
   private readonly publication: HostPublication
 
   constructor(now: () => number = () => Date.now(), actorFactory: HostActorFactory | null = null,
-      stateSaved: (projectId: string, reason?: CardRefreshSaveReason) => void = scheduleCardRefresh) {
+      stateSaved: (projectId: string, reason?: CardRefreshSaveReason) => void = scheduleCardRefresh,
+      forceQueued: boolean = false) {
+    this.forceQueued = forceQueued
     this.now = now
     this.actorFactory = actorFactory
     this.stateSaved = stateSaved
@@ -398,7 +390,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
       this.assertRecordAdmission(lease.record)
     } catch (error) { return Promise.reject(error as Error) }
     lease.state = 'CLOSING'
-    if (lease.record!.actor?.tickers?.ownsUi(lease.handle.leaseId) === true) {
+    if (lease.record!.actor?.tickers?.isUi(lease.handle.leaseId) === true) {
       this.syncTickerUi(lease.record!)
     }
     let entry = new MailboxEntry('RELEASE', lease)
@@ -451,27 +443,40 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     return this.admit(lease.record!, entry, !entry.coalescing)
   }
 
+  stopTickers(handle: ActorHandle, hold?: boolean): void {
+    let lease = this.activeLease(handle)
+    let tickers = lease?.record?.actor?.tickers
+    if (lease === null || tickers === undefined || !tickers.isUi(handle.leaseId)) { return }
+    if (hold === true) {
+      tickers.hold(handle.leaseId)
+      if (!tickers.allHeld()) { return }
+    }
+    this.cancelTickerWork(lease.record!)
+    tickers.stop()
+  }
+
   private syncTickerUi(record: ActorRecord): void {
     let tickers = record.actor?.tickers
     if (tickers === undefined) { return }
-    let leases = Array.from(record.leases.values())
-    let lease = leases.find((candidate: HostLease): boolean => candidate.ui && candidate.state === 'ACTIVE') ??
-      leases.find((candidate: HostLease): boolean => candidate.ui && candidate.state === 'PENDING')
-    let leaseId = lease?.handle.leaseId ?? ''
-    if (!tickers.ownsUi(leaseId)) { record.tickerRetries.clear() }
-    tickers.attachUi(leaseId)
+    // Tickers need a subscriber that can answer TICK_DUE; without one no ticker runs, fast or slow.
+    let eligible = record.subscriber?.onTickerDue !== undefined
+    let leaseIds = Array.from(record.leases.values()).filter((lease: HostLease): boolean =>
+      eligible && lease.ui && (lease.state === 'ACTIVE' || lease.state === 'PENDING'))
+      .map((lease: HostLease): string => lease.handle.leaseId)
+    if (leaseIds.length === 0) { record.tickerRetries.clear() }
+    tickers.attachUi(leaseIds)
   }
 
   private validTickerEntry(record: ActorRecord, entry: MailboxEntry): boolean {
     return !this.disposed && !record.fenced && !record.transitioning && this.validEntry(record, entry) &&
       entry.lease.state === 'ACTIVE' && record.initialized && record.actor!.ready() && entry.ticker!.isCurrent() &&
-      record.actor!.tickers?.ownsUi(entry.handle.leaseId) === true
+      record.actor!.tickers?.isUi(entry.handle.leaseId) === true
   }
 
   private enqueueTickerFiring(record: ActorRecord, firing: TickerFiring): void {
-    if (record.transitioning || (!firing.hot && record.subscriber?.onTickerDue === undefined)) { return }
+    if (record.transitioning) { return }
     let lease = Array.from(record.leases.values()).find((candidate: HostLease): boolean =>
-      candidate.state === 'ACTIVE' && record.actor?.tickers?.ownsUi(candidate.handle.leaseId) === true)
+      candidate.state === 'ACTIVE' && record.actor?.tickers?.isUi(candidate.handle.leaseId) === true)
     if (lease === undefined || this.liveLease(lease.handle) !== lease) { return }
     let ticker = firing.ticker
     if (!ticker.isCurrent()) { return }
@@ -498,7 +503,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     if (lease === null) { return this.rejected(handle) }
     let record = lease.record!
     let tickers = record.actor?.tickers
-    if (record.transitioning || tickers === undefined || !tickers.ownsUi(handle.leaseId)) {
+    if (record.transitioning || tickers === undefined || !tickers.isUi(handle.leaseId)) {
       return { status: 'REJECTED', reason: 'STALE_TICK_REQUEST' }
     }
     let ticker = tickers.flushTicker(tickRequestId)
@@ -1064,7 +1069,12 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
       record.scheduled = true
       this.ready.push(record)
     }
-    if (!this.draining && this.drainTimer === -1) { this.drain() }
+    if (this.draining || this.drainTimer !== -1) { return }
+    if (!this.forceQueued) { this.drain(); return }
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = -1
+      this.drain()
+    }, 0)
   }
 
   private drain(): void {
@@ -1556,7 +1566,6 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
           let handle: ActorHandle = { appId: identity, vmGeneration: record.vmGeneration,
             leaseId: entry.lease.handle.leaseId }
           entry.lease.handle = handle
-          if (entry.kind === 'REPLACE') { entry.lease.editsPending = false }
           this.discard(record, (pending: MailboxEntry): boolean => pending.kind !== 'RELEASE', 'INVALID_HANDLE')
           for (let pending of record.mailbox) {
             if (pending.kind === 'RELEASE' && pending.lease === entry.lease) { pending.handle = handle }
@@ -1729,7 +1738,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     return pending
   }
 
-  private alignVersion(record: ActorRecord, version: AppActorTurnVersion): void {
+  private alignVersion(record: ActorRecord, version: ActorVersion): void {
     let next = this.publication.hostVersion(record, version)
     if (next.runtimeMode !== record.options.mode) { throw new HostOperationFailure('ACTOR_NOT_READY') }
     let changed = record.vmGeneration !== next.vmGeneration
@@ -1779,22 +1788,23 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     record.recoveryOwner = null
     let actor: HostActor | null = null
     let owns = (): boolean => !this.disposed && !record.destroyed && record.actor === actor
-    const tickerPort = new InProcessTickerPort((due: TickerDue): void => {
-      if (owns()) { safe(() => record.subscriber?.onTickerDue?.(due)) }
-    })
-    let callbacks: AppActorCallbacks = {
+    let hooks: ActorHooks = {
       identity: (): string => record.appId,
       generation: (): number => record.vmGeneration,
+      recoveryOwner: (owner: ProjectStateRecoveryOwner | null): void => {
+        if (owns()) { record.recoveryOwner = owner }
+      }
+    }
+    let ports: ActorPorts = {
       enqueueTickerFiring: (firing: TickerFiring): void => {
         if (owns()) { this.enqueueTickerFiring(record, firing) }
       },
-      tickerPort: tickerPort,
-      version: (version: AppActorTurnVersion): void => { if (owns()) { this.alignVersion(record, version) } },
-      durable: (): void => { if (owns()) { record.durable = true } },
-      recoveryOwner: (owner: ProjectStateRecoveryOwner | null): void => {
-        if (owns()) { record.recoveryOwner = owner }
+      emitTickerDue: (due: TickerDue): void => {
+        if (owns()) { safe(() => record.subscriber?.onTickerDue?.(due)) }
       },
-      render: (_paint: boolean, reveal: boolean, version?: AppActorTurnVersion): void | Promise<void> => {
+      emitVersion: (version: ActorVersion): void => { if (owns()) { this.alignVersion(record, version) } },
+      emitDurable: (): void => { if (owns()) { record.durable = true } },
+      requestFrame: (reveal: boolean, version?: ActorVersion): void | Promise<void> => {
         if (!owns()) { return }
         if (record.current !== null && record.current!.lease.widget !== null &&
             !this.startupAlive(record, record.current!)) { return }
@@ -1806,7 +1816,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
         if (frame instanceof Promise) { record.frames.push(frame) }
         return frame
       },
-      snapshot: (encoded: string, version?: AppActorTurnVersion): void => {
+      emitStateSnapshot: (encoded: string, version?: ActorVersion): void => {
         if (!owns() || record.subscriber === null) { return }
         let snapshot = makeStateSnapshot(record.appId, encoded, this.publication.hostVersion(record, version))
         let subscriber = record.subscriber!
@@ -1817,7 +1827,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
           })
         }
       },
-      saved: (projectId: string): void => {
+      emitSaved: (projectId: string): void => {
         if (!this.records.has(record) || record.actor !== actor || record.options.mode !== 'LIVE_PERSISTENT' ||
             projectId !== record.options.persistKey.split('/')[0]) { return }
         let current = record.current
@@ -1832,13 +1842,14 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
           this.publication.deliver(record, () => subscriber.onStateSaved(projectId))
         }
       },
-      effects: (effects: HostEffect[], version?: AppActorTurnVersion): void => {
+      emitEffects: (effects: HostEffect[], version?: ActorVersion): void => {
         if (owns()) { this.deliverEffects(record, effects, this.publication.hostVersion(record, version)) }
       },
-      error: (kind: string, message: string): void => { if (owns()) { this.report(record, kind, message) } }
+      emitError: (kind: string, message: string): void => { if (owns()) { this.report(record, kind, message) } }
     }
-    actor = this.actorFactory === null ? new AppActor(callbacks, record, this.stateServices, new RealActorEnv(this.now)) :
-      this.actorFactory!(callbacks, record)
+    actor = this.actorFactory === null ?
+      new AppActor(ports, hooks, record, this.stateServices, new RealActorEnv(this.now)) :
+      this.actorFactory!(ports, hooks, record)
     record.actor = actor
   }
 

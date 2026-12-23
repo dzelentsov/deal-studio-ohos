@@ -1,4 +1,6 @@
-import type { EffectRequest, UiFrame } from './Messages'
+import type { HostEffect } from '../../vera/VeraUi'
+import type { ProjectStateRecoveryOwner } from '../../vera/ProjectStateMigration'
+import type { RuntimeMode } from './Messages'
 
 export interface ActorTicker {
   readonly tickerId: string
@@ -26,18 +28,40 @@ export interface TickerDue {
   elapsed: number
 }
 
-export interface ActorTickerPort {
-  emitTickerDue(due: TickerDue): void
+export interface ActorVersion {
+  readonly mode: RuntimeMode
+  readonly vmGeneration: number
+  readonly stateRevision: number
 }
 
 /**
- * The only output path from AppActor to its host. InProcessHost passes frames by reference; WorkerRuntime encodes
- * them instead. AppActor must not import the frame codec or the message DTOs directly.
+ * Everything that leaves an AppActor (spec §4.2). InProcessHost implements it on the UI thread; WorkerRuntime will
+ * turn the same calls into messages. Members are function-typed so that an ArkTS object literal can implement them.
+ * AppActor must not import the frame codec or the message DTOs.
  */
-export interface ActorPorts extends ActorTickerPort {
-  emitFrame(frame: UiFrame): void
-  emitEffect(effect: EffectRequest): void
-  emitError(kind: string, message: string, inputSeq?: number): void
-  emitStateSnapshot(encoded: string, stateRevision: number): void
-  emitCommitted(stateRevision: number, durable: boolean): void
+export interface ActorPorts {
+  /** Build a frame through the shared FrameBuilder. A Promise means building finished, never that it was delivered. */
+  requestFrame: (reveal: boolean, version?: ActorVersion) => void | Promise<void>
+  /** Generation or durable revision changed. */
+  emitVersion: (version: ActorVersion) => void
+  /** Only after the acceptance boundary of the turn (INV-6). */
+  emitEffects: (effects: HostEffect[], version?: ActorVersion) => void
+  /** The runner adds inputSeq from its current entry. */
+  emitError: (kind: string, message: string) => void
+  emitStateSnapshot: (encoded: string, version?: ActorVersion) => void
+  /** The state has become durable for the first time. */
+  emitDurable: () => void
+  /** A save was confirmed. */
+  emitSaved: (projectId: string) => void
+  /** Must not run the VM before returning. */
+  enqueueTickerFiring: (firing: TickerFiring) => void
+  /** FLUSH_AWARE only. */
+  emitTickerDue: (due: TickerDue) => void
 }
+
+/** What an AppActor asks of its turn runner or coordinates with it; never a protocol message by itself. */
+export interface ActorHooks {
+  identity: () => string
+  generation: () => number
+  /** Recovery-lock bookkeeping of the host; a no-op where there is no project store. */
+  recoveryOwner: (owner: ProjectStateRecoveryOwner | null) => void}

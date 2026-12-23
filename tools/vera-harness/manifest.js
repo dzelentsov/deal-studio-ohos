@@ -11,6 +11,7 @@ const root = path.resolve(__dirname, '../..')
 const families = [
   ['in-process-host-', 'runtime'],
   ['preview-host-', 'runtime'],
+  ['ticker-lease-', 'runtime'],
   ['caller-snapshot-', 'runtime'],
   ['host-effects-', 'runtime'],
   ['app-actor-', 'runtime'],

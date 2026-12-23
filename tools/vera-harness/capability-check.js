@@ -276,7 +276,8 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
      const actorEnv={now:()=>now,random:()=>0.5,
        startTimer(id,interval,callback){timers.set(id,{interval,callback})},
        stopTimer(id){timers.delete(id)}}
-     const runtime=new InProcessHost(undefined,(callbacks,record)=>new AppActor(callbacks,record,runtime.stateServices,actorEnv)), errors=[]
+      const runtime=new InProcessHost(undefined,(ports,hooks,traceOwner)=>
+        new AppActor(ports,hooks,traceOwner,runtime.stateServices,actorEnv)), errors=[]
     const {probe:controller}=createPreview({runtime,HostOperationFailure,HostEffectsBridge,mocks:{
       StageTrace,armReveal:()=>{},scheduleCardRefresh:()=>{},
       console:{info(){},warn(){},error(...args){errors.push(args.join(' '))}}

@@ -121,7 +121,7 @@ function hostModule(mocks={}, observe=()=>{}) {
  const {HostEffectsBridge}=load(path.join(sourceRoot,'runtime/HostEffectsBridge.ets'))
    const {AppActor}=load(path.join(sourceRoot,'runtime/AppActor.ets'))
    const runtime=new InProcessHost(undefined,mocks.actorEnv?
-    (callbacks,record)=>new AppActor(callbacks,record,runtime.stateServices,mocks.actorEnv):null)
+     (ports,hooks,traceOwner)=>new AppActor(ports,hooks,traceOwner,runtime.stateServices,mocks.actorEnv):null)
    runtimes.add(runtime)
 
  return {runtime,store,InProcessHost:{get:()=>runtime},HostOperationFailure,HostEffectsBridge}

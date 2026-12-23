@@ -237,9 +237,9 @@ function input(handle, action, value = 0, kind = 'HANDLER') {
 }
 function harness(options = {}) {
   const { AppActor } = runtime('AppActor')
-  const host = createHost(InProcessHost, () => now, (callbacks, owner) => {
+  const host = createHost(InProcessHost, () => now, (ports, hooks, traceOwner) => {
     const { ProjectStoreStateServices } = runtime('ProjectStoreStateServices')
-    const actor = new AppActor(callbacks, owner, new ProjectStoreStateServices())
+    const actor = new AppActor(ports, hooks, traceOwner, new ProjectStoreStateServices())
     return new Proxy(actor, { get(target, key) {
       if (key === 'dispatch') return (...args) => {
         const barrier = p.turnBarrier
@@ -1651,9 +1651,9 @@ const hostBaseline = {
   'entry/src/main/ets/components/VeraPreview.ets:<module>': ["import { VeraUiNode, formatVeraNumber, formatVeraClock, formatVeraDate, unitAfter, keepUnits } from '../vera/VeraUi';"],
   'entry/src/main/ets/runtime/AppActor.ets:<module>': [
     "import { UiHostEnvironment, HostEffect, VeraUiNode, decodeVeraUi } from '../vera/VeraUi';",
+    'export interface AppActorTurnVersion extends ActorVersion { }',
     'export interface AppActorTurnEffects extends AppActorTurnVersion { readonly effects: HostEffect[]; }',
-    'export interface AppActorTurnCallbacks { snapshot: (snapshot: AppActorTurnSnapshot) => void; effects: (delivery: AppActorTurnEffects) => void; render: (version: AppActorTurnVersion, pure: (call: AppActorTurnCall) => RuntimeValue) => void | Promise<void>; error: (error: AppActorTurnError) => void; durable?: () => void; saved?: (version: AppActorTurnVersion) => void; resumed?: (changed: boolean) => void; }',
-    'export interface AppActorCallbacks { render: (paint: boolean, reveal: boolean, version?: AppActorTurnVersion) => void | Promise<void>; snapshot: (encoded: string, version?: AppActorTurnVersion) => void; saved: (projectId: string) => void; effects: (effects: HostEffect[], version?: AppActorTurnVersion) => void; error: (kind: string, message: string) => void; version?: (version: AppActorTurnVersion) => void; durable?: () => void; identity?: () => string; generation?: () => number; recoveryOwner?: (owner: ProjectStateRecoveryOwner | null) => void; enqueueTickerFiring?: (firing: TickerFiring) => void; tickerPort?: ActorTickerPort; }'
+    'export interface AppActorTurnCallbacks { snapshot: (snapshot: AppActorTurnSnapshot) => void; effects: (delivery: AppActorTurnEffects) => void; render: (version: AppActorTurnVersion, pure: (call: AppActorTurnCall) => RuntimeValue) => void | Promise<void>; error: (error: AppActorTurnError) => void; durable?: () => void; saved?: (version: AppActorTurnVersion) => void; resumed?: (changed: boolean) => void; }'
   ],
   'entry/src/main/ets/runtime/AppActor.ets:AppActorTurnCoordinator': ['private host: UiHostEnvironment;'],
   'entry/src/main/ets/runtime/AppActor.ets:AppActorTurnCoordinator.constructor': [
@@ -1690,8 +1690,8 @@ const hostBaseline = {
     'this.vm = new VirtualMachine(module, this.host!, 5000000, this.safety ? { now: (): number => systemDateTime.getUptime(systemDateTime.TimeType.STARTUP), deadlineMs: 1000 } : null, this.safety ? { journalMode: flags.journalMode } : null);',
     'this.vm === null || this.host === null || this.safety !== flags.vmJournal',
     'this.host!.effectsAllowed = false;',
-    "this.coordinator = new AppActorTurnCoordinator(this.manager!, this.vm!, this.host!, this.mode, policy, { snapshot: (snapshot): void => this.publishSnapshot(snapshot.encoded, snapshot), effects: (delivery): void => { if (this.cancelled || this.disposed) { return; } this.align(delivery); this.callback(() => this.callbacks.effects(delivery.effects, delivery)); }, render: (version, pure): Promise<void> => this.render(version, pure), durable: (): void => this.markDurable(), saved: (version): void => { if (this.cancelled || this.disposed) { return; } this.align(version); this.callback(() => this.callbacks.saved(this.persistKey.split('/')[0])); }, resumed: (changed: boolean): void => { if (!this.cancelled && !this.disposed) { StageTrace.emit(this.traceOwner, 'RESUME_STATE_RELOAD', { changed: changed }); } }, error: (error): void => { reportedFailure = error; StageTrace.emit(this.traceOwner, 'ERROR', { kind: error.kind }); if (!this.cancelled && !this.disposed) { this.callback(() => this.callbacks.error(error.kind, error.code)); } } }, this.safety);",
-    'this.callback(() => this.callbacks.effects(delivery.effects, delivery));',
+    "this.coordinator = new AppActorTurnCoordinator(this.manager!, this.vm!, this.host!, this.mode, policy, { snapshot: (snapshot): void => this.publishSnapshot(snapshot.encoded, snapshot), effects: (delivery): void => { if (this.cancelled || this.disposed) { return; } this.align(delivery); this.callback(() => this.ports.emitEffects(delivery.effects, delivery)); }, render: (version, pure): Promise<void> => this.render(version, pure), durable: (): void => this.markDurable(), saved: (version): void => { if (this.cancelled || this.disposed) { return; } this.align(version); this.callback(() => this.ports.emitSaved(this.persistKey.split('/')[0])); }, resumed: (changed: boolean): void => { if (!this.cancelled && !this.disposed) { StageTrace.emit(this.traceOwner, 'RESUME_STATE_RELOAD', { changed: changed }); } }, error: (error): void => { reportedFailure = error; StageTrace.emit(this.traceOwner, 'ERROR', { kind: error.kind }); if (!this.cancelled && !this.disposed) { this.callback(() => this.ports.emitError(error.kind, error.code)); } } }, this.safety);",
+    'this.callback(() => this.ports.emitEffects(delivery.effects, delivery));',
     'allowed = this.host!.effectsAllowed', 'this.host!.effectsAllowed = false;', 'this.host!.effectsAllowed = allowed;'
   ],
   'entry/src/main/ets/runtime/AppActor.ets:AppActor.captureMemoryRuntime': ['runtime.host = this.host;', 'runtime.effectsAllowed = this.host!.effectsAllowed;', 'runtime.pendingEffects = this.host!.pendingEffects;'],
@@ -1700,8 +1700,17 @@ const hostBaseline = {
   'entry/src/main/ets/runtime/AppActor.ets:AppActor.dispose': ['this.host = null;'],
   'entry/src/main/ets/runtime/AppActor.ets:AppActor.pure': ['this.host!.effectsAllowed = false;'],
   'entry/src/main/ets/runtime/HostPublication.ets:<module>': ["import type { VeraUiNode } from '../vera/VeraUi';"],
+  'entry/src/main/ets/runtime/shared/ActorPorts.ets:<module>': [
+    "import type { HostEffect } from '../../vera/VeraUi';",
+    'export interface ActorVersion { readonly mode: RuntimeMode; readonly vmGeneration: number; readonly stateRevision: number; }',
+    'export interface ActorPorts { requestFrame: (reveal: boolean, version?: ActorVersion) => void | Promise<void>; emitVersion: (version: ActorVersion) => void; emitEffects: (effects: HostEffect[], version?: ActorVersion) => void; emitError: (kind: string, message: string) => void; emitStateSnapshot: (encoded: string, version?: ActorVersion) => void; emitDurable: () => void; emitSaved: (projectId: string) => void; enqueueTickerFiring: (firing: TickerFiring) => void; emitTickerDue: (due: TickerDue) => void; }',
+    'export interface ActorHooks { identity: () => string; generation: () => number; recoveryOwner: (owner: ProjectStateRecoveryOwner | null) => void; }'
+  ],
   'entry/src/main/ets/runtime/shared/ActorTickers.ets:<module>': ["import type { VeraUiNode } from '../../vera/VeraUi';"],
   'entry/src/main/ets/runtime/InProcessHost.ets:<module>': ["import { HostEffect } from '../vera/VeraUi';"],
+  'entry/src/main/ets/runtime/InProcessHost.ets:InProcessHost.createActor': [
+    'emitEffects: (effects: HostEffect[], version?: ActorVersion): void => { if (owns()) { this.deliverEffects(record, effects, this.publication.hostVersion(record, version)); } }'
+  ],
   'entry/src/main/ets/runtime/WidgetFrameBuilder.ets:<module>': ["import { UiHostEnvironment, VeraUiNode, decodeVeraUi, formatVeraNumber } from '../vera/VeraUi';"],
   'entry/src/main/ets/runtime/WidgetFrameBuilder.ets:WidgetFrameHost': [
     'extends UiHostEnvironment',
@@ -2500,6 +2509,7 @@ function hostParsedSource(file, text) {
 }
 function hostInventory(sources) {
   const inventory = {}
+  const actorBoundaryTypes = new Set(['ActorPorts', 'ActorHooks', 'ActorVersion', 'AppActorTurnVersion'])
   const printer = ts.createPrinter({ removeComments: true, newLine: ts.NewLineKind.LineFeed })
   for (const [file, text] of [...sources].sort(([a], [b]) => a.localeCompare(b))) {
     const source = hostParsedSource(file, text)
@@ -2590,7 +2600,9 @@ function hostInventory(sources) {
       const property = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
       const identifier = ts.isIdentifier(node)
       const declaration = (ts.isPropertyDeclaration(node) || ts.isMethodDeclaration(node)) && internal(node)
-      const hit = declaration || (property && (sensitive.has(nameOf(node)) || aliases.has(nameOf(node)) || hostLike(node.expression))) ||
+      const boundary = ts.isInterfaceDeclaration(node) && actorBoundaryTypes.has(node.name.text)
+      const effectPort = ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name)) && node.name.text === 'emitEffects'
+      const hit = declaration || boundary || effectPort || (property && (nameOf(node) === 'emitEffects' || sensitive.has(nameOf(node)) || aliases.has(nameOf(node)) || hostLike(node.expression))) ||
         (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'nextNodeId') ||
         ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && /(?:^|\/)VeraUi$/.test(node.moduleSpecifier.text)) ||
         (identifier && (node.text === 'nextNodeId' || aliases.has(node.text))) || (node.kind === ts.SyntaxKind.ThisKeyword && internal(node) && !ts.isPropertyAccessExpression(node.parent))
@@ -2598,7 +2610,7 @@ function hostInventory(sources) {
       if (identifier && ((ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) ||
           ((ts.isVariableDeclaration(node.parent) || ts.isParameter(node.parent) || ts.isPropertyDeclaration(node.parent) || ts.isClassDeclaration(node.parent)) && node.parent.name === node))) continue
       let site = node
-      while (site.parent && site.parent !== source && !ts.isStatement(site) && !ts.isVariableDeclaration(site) && !ts.isParameter(site) && !ts.isPropertyDeclaration(site) && !ts.isMethodDeclaration(site) && !ts.isHeritageClause(site) && !ts.isImportDeclaration(site) &&
+      while (!effectPort && site.parent && site.parent !== source && !ts.isStatement(site) && !ts.isVariableDeclaration(site) && !ts.isParameter(site) && !ts.isPropertyDeclaration(site) && !ts.isMethodDeclaration(site) && !ts.isHeritageClause(site) && !ts.isImportDeclaration(site) &&
           !ts.isIfStatement(site.parent) && !ts.isForOfStatement(site.parent) && !ts.isForStatement(site.parent) && !ts.isWhileStatement(site.parent)) site = site.parent
       if (ts.isMethodDeclaration(site)) {
         const signature = print(site).split(' {')[0]

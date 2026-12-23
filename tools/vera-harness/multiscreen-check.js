@@ -40,7 +40,8 @@ const actorEnv = {
     if (timers.delete(id) && id.startsWith('ticker:')) stopped.push(id.slice('ticker:'.length))
   }
 }
-const runtime = new InProcessHost(undefined, (callbacks, record) => new AppActor(callbacks, record, runtime.stateServices, actorEnv))
+const runtime = new InProcessHost(undefined, (ports, hooks, traceOwner) =>
+  new AppActor(ports, hooks, traceOwner, runtime.stateServices, actorEnv))
 const {probe:p} = createPreview({runtime, HostOperationFailure, HostEffectsBridge})
 p.vbc2 = compiled.vbc2
 p.previewOnly = false

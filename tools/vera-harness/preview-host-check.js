@@ -14,6 +14,7 @@ const logs = []
 const adapterCalls = []
 const callbackErrors = []
 const unhandled = []
+const forceQueued = process.argv.includes('--force-queued')
 let now = 100000
 let nextTimer = 0
 let saveFailure = false
@@ -250,7 +251,7 @@ function pause(host) {
   return () => { host.draining = false; host.drain() }
 }
 function fixture(program = programs.basic, config = {}) {
-  const h = config.host || new InProcessHost(() => now)
+  const h = config.host || new InProcessHost(() => now, null, undefined, forceQueued)
   if (!hosts.includes(h)) hosts.push(h)
   const p = new VeraPreview()
   previews.push(p)
@@ -349,6 +350,25 @@ test('acquire delivers frame, snapshot and effects before its promise settles', 
   assert.equal(f.p.handle.vmGeneration, f.p.frameVmGeneration)
 })
 
+if (forceQueued) test('queued admission does not publish or apply input before returning', async () => {
+  const f = fixture()
+  await f.mount()
+  const revision = f.p.revision
+  const frameCount = f.frames.length
+  f.p.handleAction('add', 4)
+  const call = f.calls.find(call => call.name === 'postInput')
+  assert.equal(call.result.status, 'ACCEPTED')
+  assert.equal(f.p.inFlight.inputSeq, call.result.inputSeq)
+  assert.equal(f.frames.length, frameCount)
+  assert.equal(f.p.revision, revision)
+  assert.equal(text(f.p), '0')
+  await pump()
+  assert.equal(f.p.inFlight, null)
+  assert.equal(f.p.lastAppliedSeq, call.result.inputSeq)
+  assert.equal(text(f.p), '4')
+  assert.equal((await f.state()).n, 4)
+})
+
 test('rapid program changes and promotion serialize lifecycle operations', async () => {
   const f = fixture(programs.basic, { previewOnly: true })
   await f.mount()
@@ -366,7 +386,7 @@ test('rapid program changes and promotion serialize lifecycle operations', async
   }
   f.p.vbc2 = programs.newer.vbc2
   f.p.onProgramChanged()
-  await microtasks()
+  await pump()
   assert(unblock)
   f.p.previewOnly = false
   f.p.onPreviewOnlyChanged()
@@ -479,7 +499,7 @@ test('disappear during pending acquire releases the late real lease before repla
     return acquired
   }
   f.p.aboutToAppear()
-  await microtasks()
+  await pump()
   assert(acquired)
   assert.equal(f.h.leases.size, 1)
   f.p.aboutToDisappear()
@@ -924,7 +944,7 @@ test('unchanged world handlers wait for the real snapshot barrier without requir
   box.events.push({ kind: 'hit', body: 'body', other: '', x: 0, y: 0, z: 0, speed: 1, bodies: [], values: [], dx: 0, dy: 0, dz: 0, kick: 0 })
   try {
     f.p.surfaceFrame()
-    await microtasks()
+    await pump()
     assert(unblock)
     assert.equal(f.frames.length, before)
     assert.equal(f.p.inFlight.nodeKind, 'world')
@@ -2058,6 +2078,141 @@ for (const slow of [true, false]) test((slow ? 'slow' : 'fast') + ' ticker ' + (
   assert.equal(actor.env.timers.get('ticker:clock'), timerId)
 })
 
+test('hidden destination keeps slow ticker elapsed across a flush timeout', async () => {
+  const f = fixture(compile({ ticker: 1000, surface: true, animated: true }))
+  await f.mount()
+  const actor = f.actor()
+  const timer = actor.env.timers.get('ticker:clock')
+  const fire = timers.get(timer).callback
+  const started = now
+  assert(f.p.surfaceTimer >= 0)
+  f.p.destinationHidden = true
+  f.p.onDestinationHidden()
+  assert.equal(f.p.surfaceTimer, -1)
+
+  const acceptDue = f.p.acceptTickerDue
+  f.p.acceptTickerDue = () => {}
+  now += 1000
+  fire()
+  await pump()
+  const requests = () => f.events.filter(event => event.type === 'onTickerDue').map(event => event.values[0])
+  const [due] = requests()
+  assert.equal(due.elapsed, 1000)
+  const timeoutId = actor.env.timers.get('flush:' + due.tickRequestId)
+  const timeout = timers.get(timeoutId)
+  assert.equal(timeout.at, now + 2000)
+  now += 1999
+  assert(actor.tickers.flushTicker(due.tickRequestId), 'request remains live just before its deadline')
+  now++
+  timeout.callback()
+  assert(!timers.has(timeoutId))
+  assert.equal(actor.tickers.flushes.size, 0)
+
+  f.p.acceptTickerDue = acceptDue
+  f.p.acceptTickerDue(due)
+  await pump()
+  const admissions = () => f.calls.filter(call => ['postInput', 'completeTickerFlush'].includes(call.name))
+  assert.deepEqual(admissions().map(call => call.result), [{ status: 'REJECTED', reason: 'STALE_TICK_REQUEST' }])
+  assert.deepEqual((await f.state()).order, [])
+
+  now = started + 4500
+  draft(f.p, 'after timeout')
+  fire()
+  await pump()
+  const [, next] = requests()
+  assert.notEqual(next.tickRequestId, due.tickRequestId)
+  assert.equal(next.elapsed, 4500)
+  const [, edit, completion] = admissions()
+  assert.equal(edit.args[1].kind, 'FIELD')
+  assert.equal(edit.result.status, 'ACCEPTED')
+  assert.deepEqual(completion.args, [f.p.handle, next.tickRequestId])
+  assert.equal(completion.result.status, 'ACCEPTED')
+  assert(completion.result.inputSeq > edit.result.inputSeq)
+  const state = await f.state()
+  assert.deepEqual(state.order, ['field', 'tick'])
+  assert.deepEqual(state.seen, ['after timeout'])
+  assert.equal(f.actor(), actor)
+  assert.equal(actor.env.timers.get('ticker:clock'), timer)
+  assert(!f.calls.some(call => call.name === 'postSurfaceFrame'))
+})
+
+for (const prior of [true, false]) test('slow ticker ' + (prior ? 'tolerates only a prior flush error' : 'does not complete on a new flush error'), async () => {
+  const f = fixture(prior ? compile({ ticker: 1000, effect: true }) : programs.slow, { persistKey: 'ticker-flush-error/version' })
+  await f.mount()
+  await pump()
+  const fire = timers.get(f.actor().env.timers.get('ticker:clock')).callback
+  if (prior) {
+    saveFailure = true
+    try {
+      f.p.handleAction('add', 1)
+      await pump()
+    } finally { saveFailure = false }
+    assert.equal(f.p.flushFailure?.message, 'STATE_PUBLISH_FAILED')
+  }
+  now += 1000
+  draft(f.p, 'ticker draft')
+  const before = f.calls.length
+  if (prior) {
+    await finish(assert.rejects(f.p.controller.flushAndSnapshot(), /STATE_PUBLISH_FAILED/))
+    const adapters = adapterCalls.length
+    const post = f.h.postEffectResult
+    let results = 0
+    f.h.postEffectResult = function(...args) { results++; return post.apply(this, args) }
+    assert.equal(f.h.postRefresh(f.p.handle, 'APP').status, 'ACCEPTED')
+    await pump()
+    assert.equal(adapterCalls.length, adapters + 1)
+    assert.equal(results, 0)
+    assert.equal(f.calls.length, before)
+  }
+  saveFailure = !prior
+  try {
+    fire()
+    await pump()
+  } finally { saveFailure = false }
+  const [{ values: [{ tickRequestId }] }] = f.events.filter(event => event.type === 'onTickerDue')
+  const admissions = f.calls.slice(before)
+  assert.deepEqual(admissions.map(call => call.name), prior ? ['postInput', 'completeTickerFlush'] : ['postInput'])
+  const [edit, completion] = admissions
+  assert.equal(edit.args[1].kind, 'FIELD')
+  assert.equal(edit.result.status, 'ACCEPTED')
+  const state = await f.state()
+  if (prior) {
+    assert.deepEqual(completion.args, [f.p.handle, tickRequestId])
+    assert.equal(completion.result.status, 'ACCEPTED')
+    assert.deepEqual(state.order, ['answer', 'field', 'tick'])
+    assert.deepEqual(state.seen, ['ticker draft'])
+  } else {
+    assert(f.events.some(event => event.type === 'onError' && event.values[1] === 'STATE_PUBLISH_FAILED' &&
+      event.values[2] === edit.result.inputSeq))
+    assert.deepEqual(state.order, [])
+  }
+})
+
+test('slow ticker completion retries once on real mailbox writable', async () => {
+  const f = fixture(programs.slow)
+  await f.mount()
+  now += 1000
+  const deliver = pause(f.h)
+  timers.get(f.actor().env.timers.get('ticker:clock')).callback()
+  deliver()
+  const resume = pause(f.h)
+  const completions = () => f.calls.filter(call => call.name === 'completeTickerFlush')
+  const statuses = () => completions().map(call => call.result.status)
+  try {
+    fill(f.h, f.p)
+    await microtasks()
+    assert.deepEqual(statuses(), ['BACKPRESSURE'])
+  } finally { resume() }
+  await pump()
+  const [{ values: [{ tickRequestId }] }] = f.events.filter(event => event.type === 'onTickerDue')
+  assert(f.events.some(event => event.type === 'onMailboxWritable'))
+  assert.deepEqual(statuses(), ['BACKPRESSURE', 'ACCEPTED'])
+  assert.deepEqual(completions().map(call => call.args), [[f.p.handle, tickRequestId], [f.p.handle, tickRequestId]])
+  const state = await f.state()
+  assert.equal(state.n, 1)
+  assert.equal(state.order.at(-1), 'tick')
+})
+
 test('animated surface start and destination restart respect loop and commit-policy save deadlines', async () => {
   const started = now
   const f = fixture(compile({ surface: true, animated: true }), { persistKey: 'surface-clock/version' })
@@ -2158,6 +2313,49 @@ test('animated surface start and destination restart respect loop and commit-pol
     assert(fresh[0].args[1].every(draw => draw.surfaceRevision === g.p.surfaceRevision))
     assert(g.frames.at(-1).gfx.every(gfx => gfx.surfaceRevision === g.p.surfaceRevision))
   }
+})
+
+test('background checkpoint and foreground widgetRefresh preserve uncapped fast ticker elapsed', async () => {
+  const persistKey = 'ticker-background/version'
+  const f = fixture(compile({ ticker: 100, refreshDelta: 10 }), { persistKey })
+  await f.mount()
+  const actor = f.actor()
+  const fire = () => timers.get(actor.env.timers.get('ticker:clock')).callback()
+  const elapsed = []
+  const hooks = actor.tickers.hooks
+  const run = hooks.run
+  hooks.run = (action, ms) => { elapsed.push(ms); return run(action, ms) }
+  now += 100
+  fire()
+  await pump()
+  assert.deepEqual(elapsed, [100])
+  assert.equal(actor.manager.status().dirty, true)
+
+  f.p.appForeground = false
+  f.p.onForegroundChanged()
+  await finish(f.h.checkpointBackground())
+  assert.equal(actor.manager.status().dirty, false)
+  const file = [...disk.keys()].find(file => file.endsWith('/' + persistKey + '.state.json'))
+  assert(file)
+  assert.equal(unpack(JSON.parse(disk.get(file)).value).n, 11)
+  for (let i = 0; i < 15; i++) {
+    now += 100
+    fire()
+    await pump()
+  }
+  assert.deepEqual(elapsed, [100])
+
+  f.p.appForeground = true
+  f.p.onResume()
+  await pump()
+  assert.equal((await f.state()).n, 21)
+  for (let i = 0; i < 2; i++) {
+    now += 100
+    fire()
+    await pump()
+  }
+  assert.deepEqual(elapsed, [100, 1600, 100])
+  assert.deepEqual((await f.state()).order, ['refresh', 'tick', 'refresh', 'tick', 'tick'])
 })
 
 test('composition preserves loop-start marker while FIELD commit resets the checkpoint deadline', async () => {

@@ -23,6 +23,12 @@ export interface ExecutionHost extends EffectResultHost {
   release(handle: ActorHandle, options?: ReleaseOptions): Promise<void>
   postInput(handle: ActorHandle, input: InputEvent): AdmissionResult
   completeTickerFlush(handle: ActorHandle, tickRequestId: string): AdmissionResult
+  /**
+   * UI-initiated stop for what the actor cannot see: tearing a program down, or a painting or world-build failure.
+   * Needs the UI lease that owns the tickers. The next successful view rebuilds the table, unless hold is set:
+   * then no view restarts tickers for this lease, which is for teardown ahead of release.
+   */
+  stopTickers(handle: ActorHandle, hold?: boolean): void
   postSurfaceFrame(handle: ActorHandle, frame: SurfaceFrameEvent): AdmissionResult
   acquireWidgetAction(program: ProgramRef, options: AcquireOptions, action: WidgetAction,
     dependencies: HostWidgetActionDependencies,

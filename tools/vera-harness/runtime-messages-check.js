@@ -12,6 +12,12 @@ const interfaces = {
   ProgramRef: ['vbc2:string', 'stamp:string'],
   AcquireOptions: ['mayGoLive?:boolean', 'mode:RuntimeMode', 'persistKey:string', 'seedState:string'],
   ActorHandle: ['appId:string', 'vmGeneration:number', 'leaseId:string'],
+  WorkerHello: ["type:'HELLO'", 'protocol:number'],
+  WorkerInit: ["type:'INIT'", 'slotId:number', 'workerEpoch:number', 'baseDir:string', 'policy:HostPolicy', 'sharedImmutable:boolean', 'testMode:boolean'],
+  WorkerReady: ["type:'READY_WORKER'", 'protocol:number'],
+  WorkerMessageError: ["type:'WORKER_MESSAGE_ERROR'"],
+  WorkerTestEcho: ["type:'TEST_ECHO'", 'id:number', 'payload:string'],
+  WorkerTestStuck: ["type:'TEST_STUCK'"],
   DrawRequest: ['nodeId:number', 'entry:string', 'surfaceRevision:number'],
   SurfaceFrameEvent: ['elapsed:number', 'actions:string[]', 'draws:DrawRequest[]', 'loopStartedAt?:number', 'resumeFrame?:boolean', 'worldOnly?:boolean', 'worldStopping?:boolean'],
   SceneEventPayload: ['kind:string', 'body:string', 'other:string', 'x:number', 'y:number', 'z:number', 'speed:number', 'bodies:string[]', 'values:number[]', 'dir?:number[]'],
@@ -134,7 +140,8 @@ test('exact exported plain boundary inventories', () => {
   const imports = syntax.statements.filter(ts.isImportDeclaration)
   assert.deepEqual(imports.map(node => [node.moduleSpecifier.text, compact(node.importClause)]), [
     ['../../vera/VeraScene', '{WorldSpec}'],
-    ['./ActorPorts', 'type{TickerDue}']
+    ['./ActorPorts', 'type{TickerDue}'],
+    ['../HostPolicy', 'type{HostPolicy}']
   ])
   const declarations = syntax.statements.filter(node => !ts.isImportDeclaration(node))
   assert.deepEqual(declarations.map(s => s.name && s.name.text).sort(), [...Object.keys(interfaces), ...Object.keys(aliases)].sort())

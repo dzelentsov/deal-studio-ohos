@@ -7,7 +7,7 @@ import { decodeScene, WorldSpec as SceneSpec } from '../vera/VeraScene'
 import { carryState } from '../vera/VeraStateCarry'
 import { STATE_MAX_BYTES } from './shared/Limits'
 import { ActorEnv, RealActorEnv } from './shared/ActorEnv'
-import type { ActorTickerPort, TickerDue, TickerFiring } from './shared/ActorPorts'
+import type { ActorHooks, ActorPorts, ActorVersion, TickerDue, TickerFiring } from './shared/ActorPorts'
 import { ActorTickers } from './shared/ActorTickers'
 import type { StateServices } from './shared/StateServices'
 import type { ProjectStateRecoveryOwner } from '../vera/ProjectStateMigration'
@@ -44,11 +44,7 @@ interface AppActorTurnOwner {
   readonly generation: number
 }
 
-export interface AppActorTurnVersion {
-  readonly mode: RuntimeMode
-  readonly vmGeneration: number
-  readonly stateRevision: number
-}
+export interface AppActorTurnVersion extends ActorVersion {}
 
 export interface AppActorCheckpoint {
   readonly completion: Promise<string>
@@ -968,21 +964,6 @@ export class AppActorTurnCoordinator {
   }
 }
 
-export interface AppActorCallbacks {
-  render: (paint: boolean, reveal: boolean, version?: AppActorTurnVersion) => void | Promise<void>
-  snapshot: (encoded: string, version?: AppActorTurnVersion) => void
-  saved: (projectId: string) => void
-  effects: (effects: HostEffect[], version?: AppActorTurnVersion) => void
-  error: (kind: string, message: string) => void
-  version?: (version: AppActorTurnVersion) => void
-  durable?: () => void
-  identity?: () => string
-  generation?: () => number
-  recoveryOwner?: (owner: ProjectStateRecoveryOwner | null) => void
-  enqueueTickerFiring?: (firing: TickerFiring) => void
-  tickerPort?: ActorTickerPort
-}
-
 class AppActorStorageFactory implements StateStorageFactory {
   private services: StateServices
 
@@ -1034,7 +1015,8 @@ class AppActorMemoryRuntime {
 }
 
 export class AppActor implements HostActor {
-  private callbacks: AppActorCallbacks
+  private ports: ActorPorts
+  private hooks: ActorHooks
   private traceOwner: Object
   private services: StateServices
   private vm: VirtualMachine | null = null
@@ -1065,16 +1047,17 @@ export class AppActor implements HostActor {
   private env: ActorEnv
   readonly tickers: ActorTickers
 
-  constructor(callbacks: AppActorCallbacks, traceOwner: Object, services: StateServices,
+  constructor(ports: ActorPorts, hooks: ActorHooks, traceOwner: Object, services: StateServices,
       env: ActorEnv = new RealActorEnv()) {
-    this.callbacks = callbacks
+    this.ports = ports
+    this.hooks = hooks
     this.traceOwner = traceOwner
     this.services = services
     this.env = env
     this.tickers = new ActorTickers(env, traceOwner, {
       alive: (): boolean => this.ready() && this.mode !== 'PREVIEW',
-      enqueue: (firing: TickerFiring): void => { this.callbacks.enqueueTickerFiring?.(firing) },
-      emitDue: (due: TickerDue): void => { this.callbacks.tickerPort?.emitTickerDue(due) },
+      enqueue: (firing: TickerFiring): void => { this.ports.enqueueTickerFiring(firing) },
+      emitDue: (due: TickerDue): void => { this.ports.emitTickerDue(due) },
       run: (action: string, elapsed: number): Promise<void> =>
         this.dispatch(action, new VeraNumberValue(elapsed), true, 'TICK')
     })
@@ -1129,13 +1112,13 @@ export class AppActor implements HostActor {
   }
 
   private align(version: AppActorTurnVersion = this.version()): void {
-    this.callback(() => this.callbacks.version?.(version))
+    this.callback(() => this.ports.emitVersion(version))
   }
 
   private markDurable(): void {
     if (this.durable) { return }
     this.durable = true
-    this.callback(() => this.callbacks.durable?.())
+    this.callback(() => this.ports.emitDurable())
   }
 
   private accepted(result: StateAcceptanceResult): void {
@@ -1149,7 +1132,7 @@ export class AppActor implements HostActor {
     if (this.cancelled || this.disposed || this.mode === 'PREVIEW') { return }
     this.align(version)
     StageTrace.snapshot(this.traceOwner, encoded)
-    this.callback(() => this.callbacks.snapshot(encoded, version))
+    this.callback(() => this.ports.emitStateSnapshot(encoded, version))
   }
 
   private async render(version: AppActorTurnVersion,
@@ -1159,7 +1142,7 @@ export class AppActor implements HostActor {
     this.callbacksActive++
     this.pureCapability = pure
     try {
-      await this.callbacks.render(true, this.reveal, version)
+      await this.ports.requestFrame(this.reveal, version)
     } finally {
       this.pureCapability = null
       this.callbacksActive--
@@ -1196,7 +1179,7 @@ export class AppActor implements HostActor {
     let target: AcquireOptions = { mode: options.mode, persistKey: options.persistKey, seedState: options.seedState }
     let source: ProgramRef = { vbc2: program.vbc2, stamp: program.stamp }
     let initialize = (owner: ProjectStateRecoveryOwner | null): Promise<void> => this.enqueue(async (): Promise<void> => {
-      this.callback(() => this.callbacks.recoveryOwner?.(owner))
+      this.callback(() => this.hooks.recoveryOwner(owner))
       try {
         validate?.()
         await this.retire()
@@ -1206,7 +1189,7 @@ export class AppActor implements HostActor {
           validate?.()
           await this.refreshWidget()
         }
-      } finally { this.callback(() => this.callbacks.recoveryOwner?.(null)) }
+      } finally { this.callback(() => this.hooks.recoveryOwner(null)) }
     })
     this.pendingInitializations++
     try {
@@ -1255,7 +1238,7 @@ export class AppActor implements HostActor {
       this.host!.effectsAllowed = false
       let policy = new CommitPolicy()
       let persistent = this.mode === 'LIVE_PERSISTENT'
-      let appId = persistent ? options.persistKey : this.callbacks.identity?.() || options.persistKey || 'memory'
+      let appId = persistent ? options.persistKey : this.hooks.identity() || options.persistKey || 'memory'
       let managerOptions = new AppActorStateOptions()
       managerOptions.appId = appId
       managerOptions.stamp = program.stamp
@@ -1266,7 +1249,7 @@ export class AppActor implements HostActor {
       managerOptions.rollbackGuard = this.safety ? this.vm! : undefined
       managerOptions.vmJournal = this.safety
       managerOptions.journalMode = flags.journalMode
-      managerOptions.vmGeneration = persistent ? undefined : this.callbacks.generation?.() ?? 1
+      managerOptions.vmGeneration = persistent ? undefined : this.hooks.generation()
       managerOptions.policy = policy
       managerOptions.durable = (): void => this.markDurable()
       managerOptions.diagnosticEnabled = (): boolean => StageTrace.enabled()
@@ -1306,14 +1289,14 @@ export class AppActor implements HostActor {
           effects: (delivery): void => {
             if (this.cancelled || this.disposed) { return }
             this.align(delivery)
-            this.callback(() => this.callbacks.effects(delivery.effects, delivery))
+            this.callback(() => this.ports.emitEffects(delivery.effects, delivery))
           },
           render: (version, pure): Promise<void> => this.render(version, pure),
           durable: (): void => this.markDurable(),
           saved: (version): void => {
             if (this.cancelled || this.disposed) { return }
             this.align(version)
-            this.callback(() => this.callbacks.saved(this.persistKey.split('/')[0]))
+            this.callback(() => this.ports.emitSaved(this.persistKey.split('/')[0]))
           },
           resumed: (changed: boolean): void => {
             if (!this.cancelled && !this.disposed) {
@@ -1323,7 +1306,7 @@ export class AppActor implements HostActor {
           error: (error): void => {
             reportedFailure = error
             StageTrace.emit(this.traceOwner, 'ERROR', { kind: error.kind })
-            if (!this.cancelled && !this.disposed) { this.callback(() => this.callbacks.error(error.kind, error.code)) }
+            if (!this.cancelled && !this.disposed) { this.callback(() => this.ports.emitError(error.kind, error.code)) }
           }
         }, this.safety)
         this.active = true
@@ -1369,7 +1352,7 @@ export class AppActor implements HostActor {
             throw new AppActorTurnError('STATE_COMMIT_UNCERTAIN', 'state')
           }
           StageTrace.emit(this.traceOwner, 'STATE_RECOVERY', { outcome: 'COMMITTED' })
-          this.callback(() => this.callbacks.error('state', 'STATE_RECOVERY'))
+          this.callback(() => this.ports.emitError('state', 'STATE_RECOVERY'))
           if (!this.ready() || this.cancelled || this.disposed) {
             throw new AppActorTurnError('STATE_COMMIT_UNCERTAIN', 'state')
           }
@@ -1385,7 +1368,7 @@ export class AppActor implements HostActor {
         let kind = error instanceof AppActorTurnError ? error.kind : initialKind
         StageTrace.emit(this.traceOwner, 'ERROR', { kind: kind })
         if (!this.cancelled && !this.disposed) {
-          this.callback(() => this.callbacks.error(kind,
+          this.callback(() => this.ports.emitError(kind,
             error instanceof AppActorTurnError ? error.code : 'STATE_INITIALIZATION_FAILED'))
         }
       }
@@ -1535,7 +1518,7 @@ export class AppActor implements HostActor {
         if (result.status === 'COMMITTED') {
           let snapshot = this.manager!.committedSnapshot()!
           this.publishSnapshot(snapshot.encoded, this.version())
-          this.callback(() => this.callbacks.saved(this.persistKey.split('/')[0]))
+          this.callback(() => this.ports.emitSaved(this.persistKey.split('/')[0]))
           StageTrace.emit(this.traceOwner, 'SAVE', { digest: snapshot.digest, result: 'OK' })
         }
         return true

@@ -1,5 +1,5 @@
 import type { ActorTickers } from './ActorTickers'
-import type { AppActorCallbacks, AppActorCheckpoint } from '../AppActor'
+import type { AppActorCheckpoint } from '../AppActor'
 import type { ProgramRef, AcquireOptions } from './Messages'
 import type { RuntimeValue } from '../../vera/VeraInterpreter'
 import type { StateSnapshot } from './StatePort'

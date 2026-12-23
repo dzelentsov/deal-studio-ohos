@@ -1329,17 +1329,15 @@ test('a canceled slow ticker flush cannot deliver or complete again', async () =
   const { actor } = h.liveLease(a).record
   const clock = actorTimer(actor, 'ticker:clock')
   assert.equal(clock.interval, 1000)
-  let due, wrongLease, tick, retry, input
+  let due, tick, retry, input
   p.tickerDueHook = event => {
     assert.equal(due, undefined, 'a stale callback cannot issue a second flush')
     due = event
     const flushTimer = actor.env.timers.get('flush:' + event.tickRequestId)
     assert(actorIntervals.has(flushTimer))
-    wrongLease = h.completeTickerFlush(b, event.tickRequestId)
-    assert(actorIntervals.has(flushTimer), 'a non-owner cannot clear the flush timeout')
-    tick = h.completeTickerFlush(a, event.tickRequestId)
-    assert(!actorIntervals.has(flushTimer), 'admission clears the flush timeout')
-    actor.tickers.stop()
+    tick = h.completeTickerFlush(b, event.tickRequestId)
+    assert(!actorIntervals.has(flushTimer), 'admission from the newer lease clears the flush timeout')
+    h.stopTickers(b)
     retry = h.completeTickerFlush(a, event.tickRequestId)
     input = post(h, a, 'add', 2)
   }
@@ -1352,7 +1350,6 @@ test('a canceled slow ticker flush cannot deliver or complete again', async () =
   })
   assert.equal(due?.tickerId, 'clock')
   assert.equal(due.elapsed, 1000)
-  rejected(wrongLease)
   assert.equal(accepted(tick), 1)
   const inputSeq = accepted(input)
   assert.equal(inputSeq, 2)
@@ -1536,8 +1533,8 @@ test('coalescing is lease-scoped even when ticker, view and draw keys match', as
     accepted(h.requestDraw(a, [draw()]))
     accepted(h.requestDraw(b, [draw()]))
   })
-  assert.deepEqual((await snapshot(h, b)).marks, [6])
-  assert.equal(p.frames.length, 6)
+  assert.deepEqual((await snapshot(h, b)).marks, [6, 3])
+  assert.equal(p.frames.length, 7)
 })
 
 test('actor ticker edit gate blocks admission and queued delivery without consuming elapsed time', async () => {
@@ -3346,9 +3343,9 @@ function delayedActors() {
   const actors = []
   const { AppActor } = load(path.join(root, 'runtime/AppActor.ets'))
   const { ProjectStoreStateServices } = load(path.join(root, 'runtime/ProjectStoreStateServices.ets'))
-  const factory = (callbacks, owner) => {
-    const real = new AppActor(callbacks, owner, new ProjectStoreStateServices())
-    const control = { real, callbacks, owner, calls: [], gates: new Map(), facade: { tickers: real.tickers } }
+  const factory = (ports, hooks, owner) => {
+    const real = new AppActor(ports, hooks, owner, new ProjectStoreStateServices())
+    const control = { real, ports, hooks, owner, calls: [], gates: new Map(), facade: { tickers: real.tickers } }
     control.hold = method => {
       const gate = deferred()
       control.gates.set(method, gate)
@@ -3740,19 +3737,19 @@ test('async effect-result dispatch is not replayed and preserves following snaps
 test('obsolete actor callbacks cannot publish after replacement or disposal', async () => {
   const { actors, factory } = delayedActors()
   const h = host(factory), p = probe(), a = await acquire(h, p)
-  const old = actors[0].callbacks
+  const old = actors[0].ports
   const b = await finish(h.replaceProgram(a, programs.newer, options()))
   p.reset()
-  old.snapshot(encoded(99))
-  old.saved('obsolete')
-  old.effects([])
-  old.error('handler', 'obsolete')
-  await old.render(true, true)
+  old.emitStateSnapshot(encoded(99))
+  old.emitSaved('obsolete')
+  old.emitEffects([])
+  old.emitError('handler', 'obsolete')
+  await old.requestFrame(true)
   assert.equal(p.frames.length + p.snapshots.length + p.saved.length + p.errors.length, 0)
   assert.equal((await snapshot(h, b)).n, 5)
   await finish(h.dispose())
-  actors[1].callbacks.snapshot(encoded(99))
-  await actors[1].callbacks.render(true, true)
+  actors[1].ports.emitStateSnapshot(encoded(99))
+  await actors[1].ports.requestFrame(true)
   assert.equal(p.frames.length + p.snapshots.length, 0)
 })
 
@@ -3987,7 +3984,7 @@ test('recovery preserves exact initiating owner without waiting for its current 
   record.checkpoints++
   const scopeGate = deferred(), entered = deferred()
   const activation = watch(store.trackStateActivation(key, async owner => {
-    actors[0].callbacks.recoveryOwner(owner)
+    actors[0].hooks.recoveryOwner(owner)
     assert.equal(record.recoveryOwner, owner)
     try {
       return await store.withExclusiveStateRecovery(key, owner, async scope => {
@@ -3995,7 +3992,7 @@ test('recovery preserves exact initiating owner without waiting for its current 
         scope.complete()
         await scopeGate.promise
       })
-    } finally { actors[0].callbacks.recoveryOwner(null) }
+    } finally { actors[0].hooks.recoveryOwner(null) }
   }))
   await finish(entered.promise)
   assert.equal(record.fenced, false)
@@ -4028,14 +4025,14 @@ test('recovery retires competitors through final save and cleanup without revivi
   const save = competitor.hold('saveNow'), cleanup = competitor.hold('dispose')
   const entered = deferred(), scopeGate = deferred()
   const recovery = watch(store.trackStateActivation(key, async owner => {
-    initiator.callbacks.recoveryOwner(owner)
+    initiator.hooks.recoveryOwner(owner)
     try {
       await store.withExclusiveStateRecovery(key, owner, async scope => {
         entered.resolve()
         await scopeGate.promise
         scope.complete()
       })
-    } finally { initiator.callbacks.recoveryOwner(null) }
+    } finally { initiator.hooks.recoveryOwner(null) }
   }))
   await until(() => competitor.calls.includes('saveNow'))
   assert.equal(competitor.owner.fenced, true)
@@ -4068,7 +4065,7 @@ test('recovery discards queued promotion and replacement targets behind the init
     const a = await acquire(h, p, programs.basic, persistent(key))
     const b = await acquire(h, p, programs.basic, options('PREVIEW'))
     const initiator = actors[0], competitor = actors[1], owner = {}
-    initiator.callbacks.recoveryOwner(owner)
+    initiator.hooks.recoveryOwner(owner)
     let pending, barrier
     await queued(h, a, p, () => {
       pending = watch(operation === 'promote' ? h.promote(b, 'LIVE_PERSISTENT', key) :
@@ -4089,7 +4086,7 @@ test('recovery discards queued promotion and replacement targets behind the init
     assert.equal(competitor.owner.fenced, true)
     assert.equal(competitor.owner.destroyed, true)
     rejected(h.requestView(b))
-    initiator.callbacks.recoveryOwner(null)
+    initiator.hooks.recoveryOwner(null)
   }
 })
 
@@ -4459,15 +4456,15 @@ test('only exact normalized recovery signal bypasses replacement buffering with 
     ['state', 'STATE_RECOVERY_FAILED'], ['recovery', 'STATE_RECOVERY'],
     ['state', 'STATE_RECOVERY extra'], ['state ', 'STATE_RECOVERY']
   ]
-  for (const [kind, message] of ordinary) candidate.callbacks.error(kind, message)
+  for (const [kind, message] of ordinary) candidate.ports.emitError(kind, message)
   assert.equal(p.errors.length, 0)
   assert.equal(record.deliveries.length, ordinary.length)
-  actors[0].callbacks.error('state', 'STATE_RECOVERY')
+  actors[0].ports.emitError('state', 'STATE_RECOVERY')
   assert.equal(p.errors.length, 0)
   const inputSeq = record.current.inputSeq
   record.current.inputSeq = 123
-  candidate.callbacks.error('STATE', 'STATE_RECOVERY')
-  candidate.callbacks.error('state', 'STATE_RECOVERY')
+  candidate.ports.emitError('STATE', 'STATE_RECOVERY')
+  candidate.ports.emitError('state', 'STATE_RECOVERY')
   assert.deepEqual(p.errors, [{ kind: 'state', message: 'STATE_RECOVERY', inputSeq: undefined }])
   assert.equal(record.deliveries.length, ordinary.length)
   assert.equal(record.turnFailed, false)
@@ -4479,24 +4476,24 @@ test('only exact normalized recovery signal bypasses replacement buffering with 
   assert.deepEqual(sequence(), ['error', 'error', 'error', 'error', 'error', 'snapshot', 'frame'])
   p.reset()
   record.fenced = true
-  candidate.callbacks.error('state', 'STATE_RECOVERY')
+  candidate.ports.emitError('state', 'STATE_RECOVERY')
   assert.equal(p.errors.length, 0)
   record.fenced = false
   record.reportedErrors.clear()
   const lease = record.leases.get(a.leaseId)
   record.current = { lease }
   lease.state = 'RELEASED'
-  candidate.callbacks.error('state', 'STATE_RECOVERY')
+  candidate.ports.emitError('state', 'STATE_RECOVERY')
   assert.equal(p.errors.length, 0)
   lease.state = 'ACTIVE'
   record.current = null
   record.reportedErrors.clear()
   record.subscriber = null
-  candidate.callbacks.error('state', 'STATE_RECOVERY')
+  candidate.ports.emitError('state', 'STATE_RECOVERY')
   assert.equal(p.errors.length, 0)
   record.subscriber = p.subscriber
   await finish(h.dispose())
-  candidate.callbacks.error('state', 'STATE_RECOVERY')
+  candidate.ports.emitError('state', 'STATE_RECOVERY')
   assert.equal(p.errors.length, 0)
   rejected(post(h, a))
 })
@@ -4537,7 +4534,7 @@ test('recovery waits for a current promotion and retires its fenced runtime afte
   const a = await acquire(h, p, programs.basic, persistent(key))
   const b = await acquire(h, p, programs.basic, options('PREVIEW'))
   const initiator = actors[0], competitor = actors[1], owner = {}
-  initiator.callbacks.recoveryOwner(owner)
+  initiator.hooks.recoveryOwner(owner)
   const gate = competitor.hold('promote')
   const promoting = watch(h.promote(b, 'LIVE_PERSISTENT', 'recovery-alias/v'))
   await until(() => competitor.calls.includes('promote'))
@@ -4562,7 +4559,7 @@ test('recovery waits for a current promotion and retires its fenced runtime afte
   assert.equal(competitor.owner.fenced, true)
   assert.equal(competitor.owner.destroyed, true)
   assert.equal(competitor.calls.filter(call => call === 'promote').length, 1, 'fenced competitors must not restore their old runtime')
-  initiator.callbacks.recoveryOwner(null)
+  initiator.hooks.recoveryOwner(null)
 })
 
 test('recovery final save failure destroys competitors and release never restores their handles', async () => {
@@ -4570,7 +4567,7 @@ test('recovery final save failure destroys competitors and release never restore
   const h = host(factory), p = probe(), key = 'recovery-failure/v'
   const a = await acquire(h, p, programs.basic, persistent(key))
   const competitor = actors[0], owner = {}, reason = Error('recovery final save refused')
-  competitor.callbacks.recoveryOwner({})
+  competitor.hooks.recoveryOwner({})
   const save = competitor.hold('saveNow')
   const barrier = h.fenceRecoveryAdmissions(key, owner)
   const drain = watch(barrier.drainOtherActorsAndStorage())
@@ -4596,9 +4593,9 @@ test('recovery waits for competing checkpoints and suppresses fenced deliveries 
   const drain = watch(barrier.drainOtherActorsAndStorage())
   await microtasks()
   assert.equal(drain.done, false)
-  competitor.callbacks.snapshot(encoded(), { mode: 'LIVE_PERSISTENT', vmGeneration: a.vmGeneration,
+  competitor.ports.emitStateSnapshot(encoded(), { mode: 'LIVE_PERSISTENT', vmGeneration: a.vmGeneration,
     stateRevision: record.stateRevision })
-  competitor.callbacks.error('state', 'late checkpoint')
+  competitor.ports.emitError('state', 'late checkpoint')
   assert.equal(p.snapshots.length + p.errors.length, 0)
   assert.equal(record.destroyed, false)
   rejected(post(h, a))
@@ -4617,16 +4614,16 @@ test('recovery owner callbacks from replaced actors cannot overwrite the current
   const h = host(factory), p = probe(), a = await acquire(h, p, programs.basic, options('PREVIEW'))
   const b = await finish(h.replaceProgram(a, programs.newer, options('PREVIEW')))
   const record = actors[1].owner, owner = {}
-  actors[1].callbacks.recoveryOwner(owner)
-  actors[0].callbacks.recoveryOwner(null)
+  actors[1].hooks.recoveryOwner(owner)
+  actors[0].hooks.recoveryOwner(null)
   assert.equal(record.recoveryOwner, owner)
-  actors[0].callbacks.recoveryOwner({})
+  actors[0].hooks.recoveryOwner({})
   assert.equal(record.recoveryOwner, owner)
   const barrier = h.fenceRecoveryAdmissions(b.appId, owner)
   await finish(barrier.drainOtherActorsAndStorage())
   barrier.release()
   assert.equal(record.fenced, false)
-  actors[1].callbacks.recoveryOwner(null)
+  actors[1].hooks.recoveryOwner(null)
   assert.equal(record.recoveryOwner, null)
 })
 
@@ -5077,7 +5074,7 @@ test('dormant settle failure preserves the committed action but uncertain settle
   })
   let uncertain = false
   actors[0].facade.runSettleTurn = async () => {
-    actors[0].callbacks.error('widgetSettle', 'settle trap')
+    actors[0].ports.emitError('widgetSettle', 'settle trap')
     throw new AppActorTurnError(uncertain ? 'STATE_COMMIT_UNCERTAIN' : 'SETTLE_TRAP', 'widgetSettle')
   }
   for (const failed of [false, true]) {

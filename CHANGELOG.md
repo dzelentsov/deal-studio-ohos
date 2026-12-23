@@ -1,5 +1,32 @@
 # Changelog
 
+## Worker Thread backend: Stage 2 — Steps 1–2 closure
+
+- `AppActor` now talks to its turn runner only through `ActorPorts` and `ActorHooks` (spec §4.2), replacing `AppActorCallbacks`; `HostActorFactory` takes `(ports, hooks, traceOwner)`. Members are function-typed so ArkTS object literals can implement them.
+- Added `ExecutionHost.stopTickers` for UI teardown and for world-build and canvas-paint failures. `VeraPreview` no longer stops tickers for errors the actor reported or for generation changes.
+- On disappear the stop holds until `release`, so the final field flush cannot restart tickers.
+- An error reported earlier no longer blocks a later slow-ticker flush; one raised during the flush still drops that tick, and save and effect flushes stay strict.
+- Tickers again require a subscriber with `onTickerDue`. Pause, composition, edit, stop and flush-completion calls count from any active UI lease; a held stop takes effect once every UI lease is held.
+- Program replacement keeps the last reported pending-edits flag until the UI reports again.
+- The D-3 resume allowance now survives a state reload that renews the handle before a resume frame has run.
+- Added the `InProcessHost` `forceQueued` test switch for the synchrony audit.
+- Verification: all harness tests passed and HAP was built.
+
+## Worker Thread backend: Stage 2 — Step 3 worker skeleton and slot
+
+- Added `WorkerEntry`/`WorkerRuntime` and the UI-side `WorkerSlot`: `HELLO` → `INIT` → `READY_WORKER` with `PROTOCOL_VERSION` 2, `onmessage`/`onmessageerror`/`onerror`/`onAllErrors`/`onexit` bound to `(slotId, workerEpoch)`, and stale callbacks ignored except an old-epoch `onexit`, which only releases its quarantine entry.
+- Added the §5.1 timeouts: slot starts 5s, graceful terminate 2 s (`shutdown()`/`drained()`, with fallback termination), force terminate 5 s as a diagnostic-only stuck report, and idle Worker TTL 30 s for empty slots. `WorkerSlotPool` implements D-6 placement: one current Worker, replacement with `workerEpoch + 1` while at most one Worker is quarantined, then fallback to `InProcessHost`.
+- Registered `runtime/worker/WorkerEntry.ets` under `buildOption.sourceOption.workers`. The built Worker closure is `WorkerEntry → @ohos:worker, WorkerRuntime`; `WorkerRuntime → HostPolicy, ActorEnv`, with no `ProjectStore`, `VeraPreview`, `InProcessHost` or ArkUI symbols.
+- Made slots single-use and moved quarantine bookkeeping into the pool. Observer exceptions cannot prevent native termination, and a quarantined exit restores placement capacity without a public exit notification. Worker-side deserialization failures report a slot fault to the host.
+- Added `TEST_ECHO` and `TEST_STUCK` controls gated by `INIT.testMode`. The `ohosTest` target includes a runner that checks real Worker echo, clean exit, a stuck report after quarantine, and replacement. It is not part of production routing.
+- The test feature resolves `WorkerEntry` relative to `WorkerSlot`. `WorkerEntry` defers `HELLO` until the Worker event loop starts because the platform can drop messages sent during module evaluation.
+- Verification: slot harness 7/7, message contracts 120/120, Worker dependency graph passed, and the 19-scenario orchestration baseline matched exactly. The `ohosTest` probe passed on a physical device (`aa test`, result code 0): protocol-v2 echo, clean `onexit`, a stuck report while the spinning Worker remained quarantined, and replacement echo and exit. Installing the test feature did not change the production HAP.
+
+Deferred to Step 4:
+
+- Allow `QUIESCE` and `STOPPED` during `DRAINING` without reopening ordinary traffic.
+- Once `AppActor` runs in the Worker, verify that the packaged Worker dependency graph excludes ArkUI and `ProjectStore`.
+
 ## Worker Thread backend: Stage 2 — Step 2 tickers and surface timing
 
 - Moved ticker scheduling and elapsed tracking from `VeraPreview` to `AppActor`. Fast ticks coalesce without flushing input; slow ticks wait for pending input to flush before delivery.

@@ -81,7 +81,8 @@ function fixture(options = {}) {
       };
       return runtimeHost;
     } } },
-    '@kit.PerformanceAnalysisKit': { hilog: { info() {}, warn() {}, error(...args) { errors.push(args); } } },
+    '../runtime/WorkerSlot': { WorkerSlot: options.workerSlot },
+    '@kit.PerformanceAnalysisKit': { hilog: { info: options.onInfo || (() => {}), warn() {}, error(...args) { errors.push(args); } } },
     '../components/LaunchTrust': loadSource(path.join(sourceRoot, 'components/LaunchTrust.ets')),
     '../runtime/trace/StageTrace': options.trace || loadSource(path.join(sourceRoot, 'runtime/trace/StageTrace.ets')),
     '../vera/AppNavigation': navigation,
@@ -610,6 +611,47 @@ async function test(name, run) {
     benchmark.ability.onCreate({ parameters: { veraVmSafetyBenchmark: 'native-benchmark' } }, uiLaunch);
     assert.equal(benchmark.ability.vmSafetyLaunchMode, 'benchmark');
     assert.deepEqual(benchmark.initialization, []);
+  });
+  await test('Only an opt-in native launch probes the entry Worker default URL and waits for exit', () => {
+    const slots = [], logs = [];
+    class ProbeSlot {
+      constructor(id, epoch, options, callbacks) {
+        Object.assign(this, { id, epoch, options, callbacks, terminated: false });
+        slots.push(this);
+      }
+      terminate() { this.terminated = true; }
+    }
+    const f = fixture({ workerSlot: ProbeSlot, onInfo: (...args) => logs.push(args) });
+    const want = { parameters: { veraWorkerProbe: '1' } };
+    f.ability.context.cacheDir = '/fixture/cache';
+    f.ability.onCreate({ parameters: { ...want.parameters, 'ohos.aafwk.param.callerUid': 10000 } }, uiLaunch);
+    assert.equal(slots.length, 0);
+    f.ability.onNewWant(want, callLaunch);
+    assert.equal(slots.length, 0);
+    f.ability.onNewWant(want, uiLaunch);
+    f.ability.onNewWant(want, uiLaunch);
+    assert.equal(slots.length, 1);
+    const [slot] = slots;
+    assert.deepEqual(slot.options, { baseDir: '/fixture/cache' });
+    const passCount = () => logs.filter(args => args[2].startsWith('VERA-WORKER-PROBE PASS')).length;
+    slot.callbacks.onReady();
+    assert.equal(slot.terminated, true);
+    assert.equal(passCount(), 0);
+    slot.callbacks.onTerminated(0);
+    assert.equal(passCount(), 1);
+    f.ability.onNewWant(want, uiLaunch);
+    assert.equal(slots.length, 2);
+    const stuck = slots[1];
+    assert.notEqual(slot.epoch, stuck.epoch);
+    stuck.callbacks.onReady();
+    stuck.callbacks.onStuck();
+    f.ability.onNewWant(want, uiLaunch);
+    assert.equal(slots.length, 2);
+    stuck.callbacks.onTerminated(0);
+    assert.equal(passCount(), 1, 'a late exit must not turn a failed probe into a pass');
+    f.ability.onNewWant(want, uiLaunch);
+    f.ability.onDestroy();
+    assert.equal(slots[2].terminated, true);
   });
   await test('Registry failure preserves library rows instead of publishing zero counts', async () => {
     let unavailable = true;
