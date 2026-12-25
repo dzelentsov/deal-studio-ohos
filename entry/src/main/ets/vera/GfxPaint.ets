@@ -218,6 +218,76 @@ export function decodeGfxOps(text: string): GfxOp[] {
   }
 }
 
+function badGfxOps(): Error { return new Error('Invalid Worker frame gfx') }
+
+function packedGfxNumber(value: Object): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value === 0) { throw badGfxOps() }
+  return value as number
+}
+
+function packedGfxString(value: Object, omitted: string = ''): string {
+  if (typeof value !== 'string' || value === omitted) { throw badGfxOps() }
+  return value as string
+}
+
+export function decodeGfxOpsStrict(text: string, maxDepth: number): GfxOp[] {
+  const unpack = (items: Object, depth: number): GfxOp[] => {
+    if (!Array.isArray(items) || depth > maxDepth) { throw badGfxOps() }
+    const result: GfxOp[] = []
+    for (const item of items as Object[]) {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) { throw badGfxOps() }
+      const record = item as Record<string, Object>
+      const op = new GfxOp()
+      for (const key of Object.keys(record)) {
+        const value = record[key]
+        switch (key) {
+          case 'k': op.kind = packedGfxString(value); break
+          case 'x': op.x = packedGfxNumber(value); break
+          case 'y': op.y = packedGfxNumber(value); break
+          case 'w': op.w = packedGfxNumber(value); break
+          case 'h': op.h = packedGfxNumber(value); break
+          case 'r': op.r = packedGfxNumber(value); break
+          case 'a': op.start = packedGfxNumber(value); break
+          case 's': op.sweep = packedGfxNumber(value); break
+          case 'l': op.lineWidth = packedGfxNumber(value); break
+          case 'z': op.size = packedGfxNumber(value); break
+          case 'c': op.color = packedGfxString(value); break
+          case 't': op.text = packedGfxString(value); break
+          case 'n': op.align = packedGfxString(value, 'left'); break
+          case 'f': op.fx = packedGfxString(value); break
+          case 'b':
+            if (value !== true) { throw badGfxOps() }
+            op.bold = true
+            break
+          case 'p':
+            if (!Array.isArray(value) || value.length === 0) { throw badGfxOps() }
+            for (const point of value as Object[]) {
+              if (typeof point !== 'number' || !Number.isFinite(point) ||
+                  (point === 0 && 1 / (point as number) === Number.NEGATIVE_INFINITY)) { throw badGfxOps() }
+            }
+            op.points = value as number[]
+            break
+          case 'o':
+            op.children = unpack(value, depth + 1)
+            if (op.children.length === 0) { throw badGfxOps() }
+            break
+          default: throw badGfxOps()
+        }
+      }
+      switch (op.kind) {
+        case 'rect': case 'roundRect': case 'circle': case 'arc': case 'sector': case 'line':
+        case 'polyline': case 'polygon': case 'path': case 'strokePath': case 'text': case 'group':
+        case 'fx': case 'moving': case 'drift': case 'repeat':
+          result.push(op)
+          break
+        default: throw badGfxOps()
+      }
+    }
+    return result
+  }
+  return unpack(JSON.parse(text) as Object, 0)
+}
+
 /**
  * How a surface of w x h units sits in a box of boxW x boxH vp: as large as fits whole, centred. The program's
  * units never change with the phone, so a ball at 50, 50 is at the same place on every screen.

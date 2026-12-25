@@ -5,6 +5,7 @@ import type { WidgetEventChain } from './host/WidgetChains'
 import type { HostActor } from './shared/HostActor'
 import type { ActorHooks, ActorPorts, ActorTicker, TickerFiring } from './shared/ActorPorts'
 import type { HostPublicationFence } from './HostPublication'
+import { ActorMailbox } from './shared/ActorMailbox'
 
 export type HostActorFactory = (ports: ActorPorts, hooks: ActorHooks, traceOwner: Object) => HostActor
 
@@ -81,7 +82,7 @@ export class ActorRecord {
   starting: boolean = false
   subscriber: AppSubscriber | null
   leases: Map<string, HostLease> = new Map<string, HostLease>()
-  mailbox: MailboxEntry[] = []
+  readonly mailbox: ActorMailbox<MailboxEntry> = new ActorMailbox<MailboxEntry>()
   current: MailboxEntry | null = null
   effects: Map<number, PendingEffect> = new Map<number, PendingEffect>()
   tickerRetries: Map<string, MailboxEntry> = new Map<string, MailboxEntry>()

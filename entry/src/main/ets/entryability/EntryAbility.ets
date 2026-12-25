@@ -31,6 +31,16 @@ import { startedByApp, presentDevParameters, describeCaller } from '../component
 import { StageTrace, StateLifecycleDiag } from '../runtime/trace/StageTrace'
 import { InProcessHost } from '../runtime/InProcessHost'
 import { WorkerSlot } from '../runtime/WorkerSlot'
+import { WorkerHost } from '../runtime/WorkerHost'
+import type { WorkerHostTransport } from '../runtime/WorkerHost'
+import { MAILBOX_INPUT_SLOTS, WORKER_IDLE_GRACE_MS } from '../runtime/HostPolicy'
+import type { AcquireOptions, ActorHandle, AdmissionResult, AppSubscriber, DrawRequest, InputEvent, ProgramRef,
+  RevisionedEffectRequest, StateSnapshotEnvelope, UiFrame, WorkerRuntimeFlags } from '../runtime/shared/Messages'
+import type { FrameEnvelope as WorkerFrameEnvelope } from '../runtime/shared/FrameCodec'
+import type { GfxOp } from '../vera/VeraGfx'
+import type { VeraUiNode } from '../vera/VeraUi'
+import { veraFrameLayoutProbe } from '../components/VeraPreview'
+import { programHashOf } from '../runtime/WidgetFrameDigest'
 import { widgetBackground, WidgetBackgroundGrant, BackgroundEvent, BackgroundOutcome } from '../runtime/WidgetBackground'
 import { initLocalModel, localModelPresent, downloadLocalModel, releaseLocalModel } from '../vera/LocalModel'
 import { loadLocalModelConfig } from '../vera/LocalModelConfig'
@@ -38,6 +48,473 @@ import { runCodewriterBenchmarksDevice } from '../vera/benchmarks/DeviceBenchmar
 import { registerWidgetActionCall } from '../vera/WidgetActionCall'
 
 const DOMAIN = 0x0000
+
+class WorkerProbeTransport implements WorkerHostTransport {
+  private readonly slot: WorkerSlot
+  private holdFirstAck: boolean
+  private heldAck: Object | null = null
+
+  constructor(slot: WorkerSlot, holdFirstAck: boolean = false) {
+    this.slot = slot
+    this.holdFirstAck = holdFirstAck
+  }
+
+  whenReady(): Promise<void> { return this.slot.whenReady() }
+  post(message: Object): boolean {
+    if (this.holdFirstAck && (message as Record<string, Object>)['type'] === 'FRAME_ACK') {
+      if (this.heldAck !== null) { return false }
+      this.heldAck = message
+      return true
+    }
+    return this.slot.post(message)
+  }
+
+  releaseFirstAck(): boolean {
+    const ack = this.heldAck
+    this.heldAck = null
+    this.holdFirstAck = false
+    return ack !== null && this.slot.post(ack)
+  }
+  setActorCount(count: number): void { this.slot.setActorCount(count) }
+  terminate(): void { this.slot.terminate() }
+  fault(reason: string): void { this.slot.faultCurrent(reason) }
+}
+
+class WorkerProbeSubscriber implements AppSubscriber {
+  private readonly frame: (frame: UiFrame) => void
+  private readonly fail: (reason: string) => void
+  private readonly writable: () => void
+  private readonly acceptError: (kind: string, message: string, inputSeq?: number) => boolean
+
+  constructor(frame: (frame: UiFrame) => void, fail: (reason: string) => void, writable: () => void,
+      acceptError: (kind: string, message: string, inputSeq?: number) => boolean = (): boolean => false) {
+    this.frame = frame
+    this.fail = fail
+    this.writable = writable
+    this.acceptError = acceptError
+  }
+
+  onViewFrame(frame: UiFrame): void { this.frame(frame) }
+  onError(kind: string, message: string, inputSeq?: number): void {
+    if (!this.acceptError(kind, message, inputSeq)) { this.fail(kind + ': ' + message) }
+  }
+  onStateSnapshot(_encoded: string, _snapshot?: StateSnapshotEnvelope): void {}
+  onStateSaved(_projectId: string): void { this.fail('unexpected durable save') }
+  onEffectRequest(_effect: RevisionedEffectRequest): void { this.fail('unexpected effect') }
+  flushPendingInputFor(_appId: string): void {}
+  onMailboxWritable(): void { this.writable() }
+}
+
+const WORKER_PERF_COUNT = 120
+const WORKER_PERF_TARGET_HZ = 60
+const WORKER_GFX_FALLBACK_HZ = 30
+const WORKER_PERF_TAG = 'VERA-WORKER-PERF'
+let workerProbeStarts = 0
+
+interface WorkerPerfGfx {
+  nodeId: number
+  surfaceRevision: number
+  ops: GfxOp[]
+}
+
+class WorkerPerfFrame {
+  readonly frame: UiFrame
+  readonly subscriberAt: number = Date.now()
+  readonly subscriberUptime: number = StateLifecycleDiag.now()
+  readonly raw: WorkerFrameEnvelope | null
+  readonly wireAt: number
+
+  constructor(frame: UiFrame, raw: WorkerFrameEnvelope | null, wireAt: number) {
+    this.frame = frame
+    this.raw = raw
+    this.wireAt = wireAt
+  }
+}
+
+function workerPerfProgram(gfx: boolean, layout: boolean = false): ProgramRef {
+  const stamp = (gfx ? 'worker-perf-gfx' : 'worker-perf-plain') + (layout ? '-layout' : '')
+  const spacerInit = layout ? 'let spacerStyle: string = "small"; if (state.n % 2 === 1) { spacerStyle = "large"; }' : ''
+  const spacer = layout ? ', ui.Spacer(spacerStyle)' : ''
+  const drawing = gfx ? `
+function draw(state: AppState): gfx.Shape[] {
+  let shapes: gfx.Shape[] = [gfx.rect(0, 0, 360, 640, "#121832")];
+  let i: number = 0;
+  while (i < 24) {
+    let x: number = (i * 47 + state.n) % 360;
+    let y: number = (i * 83 + state.n * 2) % 640;
+    shapes.push(gfx.circle(x, y, 2 + i % 3, "#ffffff55"));
+    i = i + 1;
+  }
+  let marker: gfx.Shape[] = [gfx.polygon([0, -16, 8, 0, 0, 16, -8, 0], "#ffd54a"),
+    gfx.arc(0, 0, 24, 0, 270, 3, "#ffe082")];
+  shapes.push(gfx.group(180, 320, state.n * 3, 1, 1, marker));
+  shapes.push(gfx.roundRect(24 + state.n, 572, 100, 28, 12, "accent"));
+  shapes.push(gfx.text(20, 34, 22, "left", "white", "Étoiles " + ui.numberToString(state.n), true));
+  return shapes;
+}` : ''
+  const vbc2 = compileVeraSource(`
+import * as ui from "std/ui"
+${gfx ? 'import * as gfx from "std/gfx"' : ''}
+@jsonable class AppState { n: number; }
+function init(): AppState { return {n: 0}; }
+function tap(state: AppState, value: number): AppState {
+  state.n = state.n + value;
+  return state;
+}
+function view(state: AppState): ui.View {
+  ${spacerInit}
+  return ui.Column("default", [ui.Text("body", "Étoiles " + ui.numberToString(state.n))${
+    gfx ? ', ui.Surface("default", 360, 640, "draw", "", "")' : ''}${spacer}]);
+}
+${drawing}`, stamp).vbc2
+  return { vbc2, stamp, programHash: programHashOf(vbc2) }
+}
+
+class WorkerPerfBatch {
+  readonly subscriber: AppSubscriber
+  readonly appId: string
+  private readonly worker: boolean
+  private readonly gfx: boolean
+  private readonly fail: (reason: string) => void
+  private readonly encoder: util.TextEncoder = new util.TextEncoder()
+  private readonly layout: boolean
+  private readonly targetHz: number
+  private lastLayoutAt: number = 0
+  private localDraw: ((handle: ActorHandle, draws: DrawRequest[]) => AdmissionResult) | null = null
+  private localDraws: DrawRequest[] = []
+  private localHandle: ActorHandle | null = null
+  private localGfx: UiFrame | null = null
+  private localDrawRequested: boolean = false
+  private surfaceRevision: number = 0
+  private postedUptime: number = 0
+  private layoutSeq: number = -1
+  private layoutDone: (() => void) | null = null
+  private readonly samples: Map<string, number[]> = new Map<string, number[]>()
+  private raw: WorkerFrameEnvelope | null = null
+  private wireAt: number = 0
+  private initial: WorkerPerfFrame | null = null
+  private delivered: WorkerPerfFrame | null = null
+  private inputSeq: number = 0
+  private postedAt: number = 0
+  private lastPostAt: number = 0
+  private matched: number = 0
+  private timer: number = -1
+  private stopped: boolean = false
+  private resolveBatch: (() => void) | null = null
+  private rejectBatch: ((error: Error) => void) | null = null
+
+  constructor(appId: string, worker: boolean, gfx: boolean, fail: (reason: string) => void, layout: boolean = false,
+      targetHz: number = WORKER_PERF_TARGET_HZ) {
+    this.layout = layout
+    this.targetHz = targetHz
+    this.appId = appId
+    this.worker = worker
+    this.gfx = gfx
+    this.fail = fail
+    this.subscriber = new WorkerProbeSubscriber((frame: UiFrame): void => this.receive(frame), fail, (): void => {})
+  }
+
+  capture(message: Object, wireAt: number): void {
+    if (message === null || typeof message !== 'object') { return }
+    const raw = message as WorkerFrameEnvelope
+    if (raw.type !== 'FRAME' || raw.appId !== this.appId) { return }
+    this.raw = raw
+    this.wireAt = wireAt
+  }
+
+  private receive(frame: UiFrame): void {
+    if (this.stopped) { return }
+    const received = new WorkerPerfFrame(frame, this.raw, this.wireAt)
+    this.raw = null
+    const expectedApp = this.initial?.frame.appId ?? (this.worker ? this.appId : frame.appId)
+    if (frame.appId !== expectedApp || frame.runtimeMode !== 'LIVE_EPHEMERAL') {
+      this.fail('unexpected subscriber frame identity')
+    } else if (this.initial === null && frame.appliedSeq === 0) {
+      this.initial = received
+    } else if (this.postedAt === 0) {
+      this.fail('unexpected frame for appliedSeq=' + frame.appliedSeq.toString())
+    } else if (this.localDraw !== null && frame.view === null && frame.gfx.length > 0) {
+      if (this.localGfx !== null) { this.fail('duplicate baseline draw'); return }
+      this.localGfx = frame
+      this.match()
+    } else if (this.delivered !== null) {
+      this.fail('duplicate view frame for appliedSeq=' + frame.appliedSeq.toString())
+    } else {
+      this.delivered = received
+      if (!this.worker) { this.match() }
+    }
+  }
+
+  afterReceive(): void {
+    this.raw = null
+    this.match()
+  }
+
+  firstFrameAt(handle: ActorHandle): number {
+    const initial = this.initial
+    if (initial === null || initial.frame.appId !== handle.appId || initial.frame.vmGeneration !== handle.vmGeneration ||
+        initial.frame.frameSeq !== 1 || !this.validView(initial.frame, 0)) {
+      throw new Error('missing or invalid initial frame: ' + this.appId)
+    }
+    return initial.subscriberAt
+  }
+
+  async prepareLayout(): Promise<number> {
+    if (!this.layout) { return 0 }
+    const initial = this.initial!.frame
+    const started = StateLifecycleDiag.now()
+    await new Promise<void>((resolve, reject): void => {
+      this.rejectBatch = (error: Error): void => { reject(error) }
+      this.waitLayout(0, (): void => { resolve() })
+      veraFrameLayoutProbe.apply!(initial, true)
+    })
+    this.rejectBatch = null
+    const elapsed = StateLifecycleDiag.elapsed(started)
+    if (this.gfx) {
+      for (let attempt = 0; attempt < 120 && !this.stopped && !veraFrameLayoutProbe.activeSurface?.(); attempt++) {
+        await new Promise<void>((resolve): void => { setTimeout((): void => { resolve() }, 16) })
+      }
+      if (!veraFrameLayoutProbe.activeSurface?.()) { throw new Error('Probe canvas not ready') }
+    }
+    return elapsed
+  }
+
+  private waitLayout(seq: number, done: () => void): void {
+    this.layoutSeq = seq
+    this.layoutDone = done
+    veraFrameLayoutProbe.onLayout = (observed: number): void => {
+      if (this.stopped || observed !== this.layoutSeq) { return }
+      const finish = this.layoutDone
+      this.layoutSeq = -1
+      this.layoutDone = null
+      veraFrameLayoutProbe.onLayout = null
+      finish?.()
+    }
+  }
+
+  run(handle: ActorHandle, post: (handle: ActorHandle, input: InputEvent) => AdmissionResult,
+      draw: ((handle: ActorHandle, draws: DrawRequest[]) => AdmissionResult) | null = null): Promise<void> {
+    const draws: DrawRequest[] = []
+    if (this.gfx) {
+      const root = this.initial?.frame.view as VeraUiNode | null
+      const surface = root?.children[1]
+      if (surface === undefined || surface.kind !== 'surface' || surface.id <= 0 || surface.label !== 'draw') {
+        throw new Error('missing benchmark Surface')
+      }
+      const surfaceRevision = this.layout ? (veraFrameLayoutProbe.activeSurface?.() ?? 0) : 1
+      if (surfaceRevision === 0) { throw new Error('Probe canvas not ready') }
+      this.surfaceRevision = surfaceRevision
+      draws.push({ nodeId: surface.id, entry: surface.label, surfaceRevision })
+    }
+    this.localHandle = handle
+    this.localDraw = draw
+    this.localDraws = draws
+    const input: InputEvent = { appId: handle.appId, vmGeneration: handle.vmGeneration, kind: 'HANDLER', action: 'tap',
+      payload: { kind: 'NUMBER', num: 1, str: '', bool: false, phase: '', id: 0, x: 0, y: 0 },
+      persist: false, draws: draw === null ? draws : [] }
+    return new Promise<void>((resolve, reject): void => {
+      this.resolveBatch = (): void => { resolve() }
+      this.rejectBatch = (error: Error): void => { reject(error) }
+      const send = (): void => {
+        this.timer = -1
+        if (this.stopped) { return }
+        try {
+          const now = Date.now()
+          const uptime = StateLifecycleDiag.now()
+          if (this.lastPostAt !== 0) {
+            this.add('inputIntervalMs', this.targetHz === WORKER_GFX_FALLBACK_HZ ?
+              uptime - this.postedUptime : now - this.lastPostAt)
+          }
+          this.postedUptime = uptime
+          this.postedAt = now
+          this.lastPostAt = now
+          const admission = post(handle, input)
+          if (this.stopped) { return }
+          if (admission.status !== 'ACCEPTED' || admission.inputSeq === undefined ||
+              admission.inputSeq !== this.matched + 1) {
+            this.fail('unexpected input admission: ' + JSON.stringify(admission))
+            return
+          }
+          this.inputSeq = admission.inputSeq
+          this.match()
+        } catch (error) { this.fail((error as Error).message) }
+      }
+      this.sendNext = send
+      this.timer = setTimeout(send, 0)
+    })
+  }
+
+  private sendNext: (() => void) | null = null
+
+  private validView(frame: UiFrame, value: number): boolean {
+    const view = frame.view as VeraUiNode | null
+    return view !== null && view.kind === 'column' && view.children[0]?.text === 'Étoiles ' + value.toString()
+  }
+
+  private match(): void {
+    const received = this.delivered
+    if (received === null || this.inputSeq === 0 || this.stopped) { return }
+    const frame = received.frame
+    const seq = this.inputSeq
+    if (frame.appliedSeq !== seq || frame.vmGeneration !== this.initial?.frame.vmGeneration ||
+        !this.validView(frame, this.matched + 1)) {
+      this.fail('FRAME does not match HANDLER inputSeq=' + seq.toString())
+      return
+    }
+    if (this.localDraw !== null && !this.localDrawRequested) {
+      this.localDrawRequested = true
+      const admission = this.localDraw!(this.localHandle!, this.localDraws)
+      if (admission.status !== 'ACCEPTED') { this.fail('baseline draw was not admitted') }
+      return
+    }
+    if (this.localDraw !== null && this.localGfx === null) { return }
+    const localGfx = this.localGfx
+    if (localGfx !== null && (localGfx.appliedSeq !== seq || localGfx.vmGeneration !== frame.vmGeneration ||
+        localGfx.frameSeq <= frame.frameSeq)) { this.fail('mismatched baseline draw frame'); return }
+    const gfx = localGfx?.gfx ?? frame.gfx
+    if (this.gfx) {
+      const section = gfx[0] as WorkerPerfGfx | undefined
+      const root = frame.view as VeraUiNode
+      const text = section?.ops[27]
+      if (gfx.length !== 1 || section === undefined || section.nodeId !== root.children[1]?.id ||
+          section.surfaceRevision !== this.surfaceRevision || section.ops.length !== 28 || text?.kind !== 'text' ||
+          text.text !== 'Étoiles ' + (this.matched + 1).toString()) {
+        this.fail('no matching draw ops for inputSeq=' + seq.toString())
+        return
+      }
+      this.add('gfxOps', section.ops.length)
+    } else if (frame.gfx.length !== 0) {
+      this.fail('unexpected gfx in plain workload')
+      return
+    }
+    if (this.worker && !this.measureWire(received)) { return }
+    this.add('inputToSubscriberMs', received.subscriberAt - this.postedAt)
+    this.delivered = null
+    this.localGfx = null
+    this.localDrawRequested = false
+    this.inputSeq = 0
+    if (!this.layout) { this.advance(); return }
+    const renderFrame: UiFrame = { appId: frame.appId, vmGeneration: frame.vmGeneration,
+      runtimeMode: frame.runtimeMode, stateRevision: frame.stateRevision, frameSeq: localGfx?.frameSeq ?? frame.frameSeq,
+      appliedSeq: frame.appliedSeq, reveal: frame.reveal, view: frame.view, gfx, timing: frame.timing, scenes: frame.scenes }
+    const applyAt = StateLifecycleDiag.now()
+    this.waitLayout(seq, (): void => {
+      const end = StateLifecycleDiag.now()
+      this.add('inputToLayoutMs', end - this.postedUptime)
+      if (this.targetHz === WORKER_GFX_FALLBACK_HZ) {
+        if (this.lastLayoutAt > 0) { this.add('layoutIntervalMs', end - this.lastLayoutAt) }
+        this.lastLayoutAt = end
+      }
+      this.add('subscriberToLayoutMs', end - received.subscriberUptime)
+      this.add('applyToLayoutMs', end - applyAt)
+      if (this.worker && frame.timing.length === 6) {
+        this.add('inputToLayoutLessVmPhasesMs', Math.max(0, end - this.postedUptime -
+          frame.timing[0] - frame.timing[1] - frame.timing[2]))
+      }
+      this.advance()
+    })
+    veraFrameLayoutProbe.apply!(renderFrame, false)
+    this.add('applyMs', StateLifecycleDiag.elapsed(applyAt))
+  }
+
+  private advance(): void {
+    this.postedAt = 0
+    if (++this.matched === WORKER_PERF_COUNT) {
+      this.resolveBatch?.()
+      this.resolveBatch = null
+      this.rejectBatch = null
+      this.sendNext = null
+    } else if (this.sendNext !== null) {
+      const periodMs = 1000 / this.targetHz
+      const delay = this.targetHz === WORKER_GFX_FALLBACK_HZ ?
+        Math.round(this.matched * periodMs) - Math.round((this.matched - 1) * periodMs) -
+          (StateLifecycleDiag.now() - this.postedUptime) : periodMs - (Date.now() - this.lastPostAt)
+      this.timer = setTimeout(this.sendNext!, Math.max(0, Math.round(delay)))
+    }
+  }
+
+  private measureWire(received: WorkerPerfFrame): boolean {
+    const raw = received.raw
+    const frame = received.frame
+    if (raw === null || raw.frameSeq !== frame.frameSeq || raw.appliedSeq !== frame.appliedSeq ||
+        raw.vmGeneration !== frame.vmGeneration) {
+      this.fail('missing matching raw Worker FRAME')
+      return false
+    }
+    const viewBytes = this.encoder.encodeInto(raw.payload).byteLength
+    const gfxBytes = raw.gfx === '' ? 0 : this.encoder.encodeInto(raw.gfx).byteLength
+    this.add('viewBytes', viewBytes)
+    this.add('gfxBytes', gfxBytes)
+    this.add('viewPlusGfxBytes', viewBytes + gfxBytes)
+    this.add('wireArrivalToSubscriberMs', received.subscriberAt - received.wireAt)
+    const timing = frame.timing
+    if (timing.length === 6 && timing.every((value: number): boolean => Number.isFinite(value) && value >= 0)) {
+      this.add('handlerMs', timing[0])
+      this.add('drawMs', timing[1])
+      this.add('viewMs', timing[2])
+      this.add('encodeMs', timing[5])
+      if (this.postedAt <= timing[3] && timing[3] <= timing[4] && timing[4] <= received.wireAt) {
+        this.add('inputToWorkerTurnMs', timing[3] - this.postedAt)
+        this.add('workerTurnToSendMs', timing[4] - timing[3])
+        this.add('workerSendToWireArrivalMs', received.wireAt - timing[4])
+      }
+    }
+    return true
+  }
+
+  private add(name: string, value: number): void {
+    if (!Number.isFinite(value) || value < 0) { return }
+    let values = this.samples.get(name)
+    if (values === undefined) { values = []; this.samples.set(name, values) }
+    values.push(value)
+  }
+
+  report(runId: string, label: string): void {
+    const names = ['inputIntervalMs', 'inputToSubscriberMs']
+    if (this.layout) {
+      names.push('inputToLayoutMs', 'subscriberToLayoutMs', 'applyToLayoutMs', 'applyMs')
+      if (this.targetHz === WORKER_GFX_FALLBACK_HZ) { names.push('layoutIntervalMs') }
+      if (this.worker) { names.push('inputToLayoutLessVmPhasesMs') }
+    }
+    if (this.worker) {
+      names.push('viewBytes', 'gfxBytes', 'viewPlusGfxBytes', 'wireArrivalToSubscriberMs',
+        'handlerMs', 'drawMs', 'viewMs', 'encodeMs', 'inputToWorkerTurnMs', 'workerTurnToSendMs',
+        'workerSendToWireArrivalMs')
+    }
+    if (this.gfx) { names.push('gfxOps') }
+    for (const name of names) {
+      const values = this.samples.get(name) ?? []
+      values.sort((a: number, b: number): number => a - b)
+      const n = values.length
+      hilog.info(DOMAIN, WORKER_PERF_TAG, '%{public}s', JSON.stringify({ runId, event: 'sample', batch: label,
+        metric: name, matched: this.matched, n, p50: n === 0 ? null : values[Math.ceil(n * 0.5) - 1],
+        p95: n === 0 ? null : values[Math.ceil(n * 0.95) - 1] }))
+    }
+    if (this.layout && this.targetHz === WORKER_GFX_FALLBACK_HZ) {
+      const budgetMs = 1000 / this.targetHz
+      const layout = this.samples.get('inputToLayoutMs') ?? []
+      const residual = this.samples.get('inputToLayoutLessVmPhasesMs') ?? []
+      const intervals = this.samples.get('layoutIntervalMs') ?? []
+      const elapsedMs = intervals.reduce((sum: number, interval: number): number => sum + interval, 0)
+      hilog.info(DOMAIN, WORKER_PERF_TAG, '%{public}s', JSON.stringify({ runId, event: 'cadence', batch: label,
+        targetHz: this.targetHz, budgetMs, matched: this.matched, layoutSamples: layout.length,
+        layoutOverBudget: layout.filter((ms: number): boolean => ms > budgetMs).length,
+        residualSamples: residual.length, residualOverBudget: residual.filter((ms: number): boolean => ms > budgetMs).length,
+        matchedLayoutHz: elapsedMs > 0 ? 1000 * intervals.length / elapsedMs : null }))
+    }
+  }
+
+  cancel(reason: string): void {
+    this.stopped = true
+    this.layoutDone = null
+    if (this.layout) { veraFrameLayoutProbe.onLayout = null }
+    if (this.timer !== -1) { clearTimeout(this.timer); this.timer = -1 }
+    this.sendNext = null
+    this.rejectBatch?.(new Error(reason))
+    this.rejectBatch = null
+    this.resolveBatch = null
+  }
+}
 
 class LaunchRoute {
   kind: string = 'home'
@@ -69,6 +546,8 @@ export default class EntryAbility extends UIAbility {
   private runtimeMaintenanceInitialized: boolean = false
   private workerProbe: WorkerSlot | null = null
   private workerProbeEpoch: number = 0
+  private workerProbeTimer: number = -1
+  private cancelWorkerPerf: ((reason: string) => void) | null = null
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, 'VERA', 'EntryAbility onCreate')
@@ -277,10 +756,24 @@ export default class EntryAbility extends UIAbility {
 
   private extractWorkerProbe(want: Want): void {
     const requested = (want.parameters as Record<string, Object>)['veraWorkerProbe']
-    if (requested !== '1' || this.workerProbe !== null) { return }
+    if (this.workerProbe !== null || this.cancelWorkerPerf !== null) { return }
+    if (requested === '3' || requested === '4' || requested === '6') {
+      this.runWorkerPerformanceProbe(requested !== '3', requested === '6')
+      return
+    }
+    if (requested === '2') {
+      this.runWorkerActorProbe()
+      return
+    }
+    if (requested === '5') {
+      this.runWorkerPointerBurstProbe()
+      return
+    }
+    if (requested !== '1') { return }
     const epoch = ++this.workerProbeEpoch
     let ready = false
     let faulted = false
+    workerProbeStarts++
     const slot = new WorkerSlot(epoch, epoch, { baseDir: this.context.cacheDir }, {
       onReady: (): void => {
         ready = true
@@ -306,6 +799,580 @@ export default class EntryAbility extends UIAbility {
       }
     })
     this.workerProbe = slot
+  }
+
+  private clearWorkerProbeTimer(): void {
+    if (this.workerProbeTimer !== -1) {
+      clearTimeout(this.workerProbeTimer)
+      this.workerProbeTimer = -1
+    }
+  }
+
+  private runWorkerActorProbe(): void {
+    const epoch = ++this.workerProbeEpoch
+    const appId = 'probe:worker-actor'
+    const total = MAILBOX_INPUT_SLOTS + 1
+    const oversizedInput = total - 1
+    let expected = 1
+    for (let seq = 1; seq <= total; seq++) { expected = (expected * 31 + seq) % 65521 }
+    let vbc2: string
+    try {
+      vbc2 = compileVeraSource(`
+import * as ui from "std/ui"
+@jsonable class AppState { n: number; large: boolean; }
+function init(): AppState { return {n: 1, large: false}; }
+function tap(state: AppState, value: number): AppState {
+  state.large = value < 0;
+  let increment: number = value;
+  if (state.large) { increment = -value; }
+  state.n = (state.n * 31 + increment) % 65521;
+  return state;
+}
+function view(state: AppState): ui.View {
+  let label: string = "n=" + ui.numberToString(state.n);
+  if (state.large) {
+    let chunk: string = "0123456789";
+    let i: number = 0;
+    while (i < 15) {
+      chunk = chunk + chunk;
+      i = i + 1;
+    }
+    label = label + chunk;
+  }
+  return ui.Text("body", label);
+}`, appId).vbc2
+    } catch (error) {
+      hilog.error(DOMAIN, 'VERA', 'VERA-WORKER-ACTOR-PROBE FAIL: compile: %{public}s', (error as Error).message)
+      return
+    }
+
+    let host: WorkerHost
+    let faulted = false
+    let stopped = false
+    let frames = 0
+    let consumed = 0
+    let lastCreditAt = 0
+    let oversizeSeen = false
+    let oversizeDelivered = false
+    let unavailableDelivered = false
+    let released = false
+    let retry: (() => void) | null = null
+    const fail = (reason: string): void => {
+      if (this.workerProbe !== slot || faulted) { return }
+      faulted = true
+      retry = null
+      this.clearWorkerProbeTimer()
+      hilog.error(DOMAIN, 'VERA', 'VERA-WORKER-ACTOR-PROBE FAIL: %{public}s', reason)
+      if (slot.state() === 'TERMINATED') { this.workerProbe = null }
+      else { slot.terminate() }
+    }
+    workerProbeStarts++
+    const slot = new WorkerSlot(epoch, epoch, { baseDir: this.context.cacheDir, idleWorkerTtlMs: 1000 }, {
+      onMessage: (message: Object): void => {
+        if (this.workerProbe !== slot || faulted) { return }
+        const raw = message as Record<string, Object>
+        const type = raw['type']
+        const finalCredit = type === 'CONSUMED' && raw['appId'] === appId && raw['input'] === total
+        if (type === 'CONSUMED' && raw['appId'] === appId) {
+          const count = raw['input'] as number
+          if (!Number.isSafeInteger(count) || count <= consumed || count > total) {
+            fail('invalid cumulative input credit: ' + count.toString())
+            return
+          }
+          consumed = count
+          if (finalCredit) { lastCreditAt = StateLifecycleDiag.now() }
+        }
+        if (type === 'ERROR' && (raw['message'] === 'HOST_FRAME_TOO_LARGE' ||
+            raw['message'] === 'HOST_FRAME_UNAVAILABLE')) {
+          const expectedSeq = raw['message'] === 'HOST_FRAME_UNAVAILABLE' ? oversizedInput : undefined
+          if (raw['appId'] !== appId || raw['afterFrameSeq'] !== oversizedInput ||
+              raw['appliedSeq'] !== oversizedInput || raw['fatal'] !== false || raw['inputSeq'] !== expectedSeq) {
+            fail('oversize rejected with the wrong frame dependency or input sequence')
+            return
+          }
+          oversizeSeen = true
+        }
+        host.receive(message)
+        if (finalCredit && !faulted) {
+          if (frames !== 1 || !oversizeSeen || oversizeDelivered || unavailableDelivered ||
+              !transport.releaseFirstAck()) {
+            fail('expected one frame in flight, a held oversize error and a successful ACK post')
+            return
+          }
+        }
+        if (type === 'STOPPED' && !faulted) {
+          if (!released || frames !== 2 || (!oversizeDelivered && !unavailableDelivered) ||
+              StateLifecycleDiag.now() - lastCreditAt < WORKER_IDLE_GRACE_MS || host.record(appId) !== undefined) {
+            fail('expected idle grace, STOPPED and successful DESTROY post')
+            return
+          }
+          stopped = true
+        }
+      },
+      onFault: (reason: string): void => { host.workerFault(reason); fail(reason) },
+      onStuck: (): void => { fail('no onexit') },
+      onTerminated: (code: number): void => {
+        if (this.workerProbe !== slot) { return }
+        if (!stopped) { host.workerFault('HOST_WORKER_EXIT') }
+        this.clearWorkerProbeTimer()
+        this.workerProbe = null
+        if (faulted) { return }
+        if (stopped && code === 0) {
+          hilog.info(DOMAIN, 'VERA', 'VERA-WORKER-ACTOR-PROBE PASS: initial frame, %{public}d ordered inputs, ' +
+            'latest-wins, oversize rejection and ordering gate, BACKPRESSURE/writable retry, CONSUMED before release, ' +
+            '5 s idle grace, STOPPED/DESTROY post, clean onexit', total)
+        } else {
+          hilog.error(DOMAIN, 'VERA', 'VERA-WORKER-ACTOR-PROBE FAIL: unexpected onexit code=%{public}d', code)
+        }
+      }
+    })
+    this.workerProbe = slot
+    const transport = new WorkerProbeTransport(slot, true)
+    host = new WorkerHost(transport)
+    this.workerProbeTimer = setTimeout((): void => {
+      fail('timeout: frames=' + frames.toString() + ', consumed=' + consumed.toString())
+    }, 30000)
+    const subscriber = new WorkerProbeSubscriber(
+      (frame: UiFrame): void => {
+        const view = frame.view as VeraUiNode | null
+        const initial = frames === 0
+        if (frames >= 2 || frame.appId !== appId || frame.runtimeMode !== 'LIVE_EPHEMERAL' ||
+            frame.appliedSeq !== (initial ? 0 : total) || frame.frameSeq !== (initial ? 1 : total) ||
+            (!initial && (consumed !== total || !frame.reveal)) ||
+            view === null || view.text !== 'n=' + (initial ? 1 : expected).toString()) {
+          fail('unexpected frame: seq=' + frame.frameSeq.toString() + ', applied=' + frame.appliedSeq.toString())
+          return
+        }
+        frames++
+      },
+      fail,
+      (): void => {
+        const resume = retry
+        retry = null
+        if (resume === null) { fail('unexpected writable notification') }
+        else { resume() }
+      },
+      (kind: string, message: string, inputSeq?: number): boolean => {
+        if (kind !== 'host' || frames !== 2 || !oversizeSeen) { return false }
+        if (message === 'HOST_FRAME_TOO_LARGE' && inputSeq === undefined && !oversizeDelivered) {
+          oversizeDelivered = true
+          return true
+        }
+        if (message === 'HOST_FRAME_UNAVAILABLE' && inputSeq === oversizedInput && !unavailableDelivered) {
+          unavailableDelivered = true
+          return true
+        }
+        return false
+      }
+    )
+    host.acquire(appId, { vbc2, stamp: 'worker-actor-probe', programHash: programHashOf(vbc2) },
+      { mode: 'LIVE_EPHEMERAL', persistKey: '', seedState: '' }, subscriber).then((handle: ActorHandle): void => {
+      if (this.workerProbe !== slot || faulted) { return }
+      if (frames !== 1) { fail('READY without an initial frame'); return }
+      const input: InputEvent = { appId, vmGeneration: handle.vmGeneration, kind: 'HANDLER', action: 'tap',
+        payload: { kind: 'NUMBER', num: 1, str: '', bool: false, phase: '', id: 0, x: 0, y: 0 },
+        persist: false, draws: [] }
+      for (let seq = 1; seq < total; seq++) {
+        input.payload.num = seq === oversizedInput ? -seq : seq
+        const admission = host.postInput(handle, input)
+        if (admission.status !== 'ACCEPTED' || admission.inputSeq !== seq) {
+          fail('input was not synchronously admitted at seq=' + seq.toString())
+          return
+        }
+      }
+      if (host.postInput(handle, input).status !== 'BACKPRESSURE') { fail('expected BACKPRESSURE'); return }
+      retry = (): void => {
+        input.payload.num = total
+        const admission = host.postInput(handle, input)
+        if (consumed < 1 || admission.status !== 'ACCEPTED' || admission.inputSeq !== total) {
+          fail('writable retry did not get the next sequence')
+          return
+        }
+        const release = host.release(handle)
+        release.then((): void => {
+          if (this.workerProbe !== slot || faulted) { return }
+          if (consumed !== total) { fail('released before accepted inputs returned credit'); return }
+          released = true
+        }).catch((error: Error): void => { fail(error.message) })
+        const closing = host.postInput(handle, input)
+        if (host.release(handle) !== release || closing.status !== 'REJECTED' || closing.reason !== 'LEASE_CLOSING') {
+          fail('expected closing lease and the same release promise')
+        }
+      }
+    }).catch((error: Error): void => { fail(error.message) })
+  }
+
+  private runWorkerPointerBurstProbe(): void {
+    const epoch = ++this.workerProbeEpoch
+    const runId = Date.now().toString() + '-' + epoch.toString()
+    const tag = 'VERA-WORKER-MOVE'
+    const appId = 'probe:worker-pointer-burst'
+    const movesPosted = MAILBOX_INPUT_SLOTS
+    const total = movesPosted + 1
+    let vbc2: string
+    try {
+      vbc2 = compileVeraSource(`
+import * as ui from "std/ui"
+import * as gfx from "std/gfx"
+@jsonable class AppState { moves: number; x: number; y: number; up: number; }
+function init(): AppState { return {moves: 0, x: 0, y: 0, up: 0}; }
+function pointer(state: AppState, p: gfx.Pointer): AppState {
+  if (p.phase === "move") {
+    state.moves = state.moves + 1;
+    state.x = p.x;
+    state.y = p.y;
+  }
+  if (p.phase === "up") { state.up = p.x; }
+  return state;
+}
+function view(state: AppState): ui.View {
+  return ui.Text("body", ui.numberToString(state.moves) + ":" + ui.numberToString(state.x) + ":" +
+    ui.numberToString(state.y) + ":" + ui.numberToString(state.up));
+}`, appId).vbc2
+    } catch (error) {
+      hilog.error(DOMAIN, tag, '%{public}s', JSON.stringify({ runId, outcome: 'failed', reason: (error as Error).message }))
+      return
+    }
+
+    let host: WorkerHost
+    let handle: ActorHandle | null = null
+    let faulted = false
+    let stopped = false
+    let released = false
+    let initialSeen = false
+    let upSeen = false
+    let consumed = 0
+    let completed = 0
+    let burstAt = 0
+    let latestPostAt = 0
+    let movesExecuted = 0
+    let latestToSubscriberMs = -1
+    let burstToWritableMs = -1
+    let burstToMovesDrainedMs = -1
+    let burstToReleasedMs = -1
+    const fail = (reason: string): void => {
+      if (this.workerProbe !== slot || faulted) { return }
+      faulted = true
+      this.clearWorkerProbeTimer()
+      hilog.error(DOMAIN, tag, '%{public}s', JSON.stringify({ runId, outcome: 'failed', reason }))
+      if (slot.state() === 'TERMINATED') { this.workerProbe = null }
+      else { slot.terminate() }
+    }
+    const post = (target: ActorHandle, x: number, move: boolean): AdmissionResult => {
+      return host.postInput(target, {
+        appId, vmGeneration: target.vmGeneration, kind: move ? 'SURFACE_MOVE' : 'SURFACE_UP', action: 'pointer',
+        payload: { kind: 'POINTER', num: 0, str: '', bool: false, phase: move ? 'move' : 'up', id: 1, x, y: x * 2 },
+        persist: false, draws: []
+      })
+    }
+    workerProbeStarts++
+    const slot = new WorkerSlot(epoch, epoch, { baseDir: this.context.cacheDir, idleWorkerTtlMs: 1000 }, {
+      onMessage: (message: Object): void => {
+        if (this.workerProbe !== slot || faulted) { return }
+        const raw = message as Record<string, Object>
+        const type = raw['type']
+        if (type === 'CONSUMED' && raw['appId'] === appId) {
+          const count = raw['input'] as number
+          const prefix = raw['inputCompleted'] as number
+          if (!Number.isSafeInteger(count) || count <= consumed || count > total ||
+              !Number.isSafeInteger(prefix) || prefix < completed || prefix > count) {
+            fail('invalid credit or completion counters')
+            return
+          }
+          consumed = count
+          completed = prefix
+          if (completed >= movesPosted && burstToMovesDrainedMs < 0) {
+            burstToMovesDrainedMs = StateLifecycleDiag.elapsed(burstAt)
+          }
+        }
+        host.receive(message)
+        if (type !== 'STOPPED' || faulted) { return }
+        if (!released || !upSeen || movesExecuted < 1 || latestToSubscriberMs < 0 ||
+            burstToWritableMs < 0 || burstToMovesDrainedMs < 0 || host.record(appId) !== undefined) {
+          fail('missing final frame, credit recovery, release, or DESTROY')
+          return
+        }
+        stopped = true
+      },
+      onFault: (reason: string): void => { host.workerFault(reason); fail(reason) },
+      onStuck: (): void => { fail('no onexit') },
+      onTerminated: (code: number): void => {
+        if (this.workerProbe !== slot) { return }
+        if (!stopped) { host.workerFault('HOST_WORKER_EXIT') }
+        this.clearWorkerProbeTimer()
+        if (!faulted) {
+          if (stopped && code === 0) {
+            hilog.info(DOMAIN, tag, '%{public}s', JSON.stringify({ runId, outcome: 'complete',
+              movesPosted, movesExecuted, movesMerged: movesPosted - movesExecuted, burstPostMs: latestPostAt - burstAt,
+              latestToSubscriberMs, burstToWritableMs, burstToMovesDrainedMs, burstToReleasedMs,
+              creditsReturned: consumed, inputCompleted: completed, orderedRetrySeq: 1, cleanExit: true }))
+          } else {
+            fail('unexpected onexit code=' + code.toString())
+          }
+        }
+        this.workerProbe = null
+      }
+    })
+    this.workerProbe = slot
+    host = new WorkerHost(new WorkerProbeTransport(slot))
+    this.workerProbeTimer = setTimeout((): void => {
+      fail('timeout: credits=' + consumed.toString() + ', completed=' + completed.toString())
+    }, 30000)
+    const subscriber = new WorkerProbeSubscriber((frame: UiFrame): void => {
+      if (this.workerProbe !== slot || faulted) { return }
+      const view = frame.view as VeraUiNode | null
+      const text = view?.text ?? ''
+      if (!initialSeen) {
+        if (frame.appliedSeq !== 0 || text !== '0:0:0:0') { fail('invalid initial frame'); return }
+        initialSeen = true
+        return
+      }
+      const values = text.split(':')
+      const count = Number(values[0])
+      const x = Number(values[1])
+      const y = Number(values[2])
+      const up = Number(values[3])
+      if (values.length !== 4 || !Number.isSafeInteger(count) || count < 1 || count > movesPosted ||
+          !Number.isSafeInteger(x) || x < count || x > movesPosted || y !== x * 2 ||
+          (frame.appliedSeq === 0 ? up !== 0 : frame.appliedSeq !== 1 || up !== total)) {
+        fail('invalid pointer frame: ' + text)
+        return
+      }
+      if (x === movesPosted && latestToSubscriberMs < 0) {
+        latestToSubscriberMs = StateLifecycleDiag.elapsed(latestPostAt)
+      }
+      if (frame.appliedSeq === 1) {
+        if (x !== movesPosted || upSeen) { fail('ordered retry did not see the final move'); return }
+        movesExecuted = count
+        upSeen = true
+      }
+    }, fail, (): void => {
+      if (this.workerProbe !== slot || faulted) { return }
+      const target = handle
+      if (target === null || consumed < 1 || burstToWritableMs >= 0) { fail('unexpected writable'); return }
+      burstToWritableMs = StateLifecycleDiag.elapsed(burstAt)
+      const result = post(target, total, false)
+      if (result.status !== 'ACCEPTED' || result.inputSeq !== 1) { fail('ordered retry lacked sequence 1'); return }
+      host.release(target).then((): void => {
+        if (this.workerProbe !== slot || faulted) { return }
+        if (completed !== total || consumed !== total) { fail('release preceded completion'); return }
+        burstToReleasedMs = StateLifecycleDiag.elapsed(burstAt)
+        released = true
+      }).catch((error: Error): void => { fail(error.message) })
+    })
+    host.acquire(appId, { vbc2, stamp: appId, programHash: programHashOf(vbc2) },
+      { mode: 'LIVE_EPHEMERAL', persistKey: '', seedState: '' }, subscriber).then((target: ActorHandle): void => {
+      if (this.workerProbe !== slot || faulted) { return }
+      if (!initialSeen) { fail('READY without an initial frame'); return }
+      handle = target
+      burstAt = StateLifecycleDiag.now()
+      for (let x = 1; x <= movesPosted; x++) {
+        if (x === movesPosted) { latestPostAt = StateLifecycleDiag.now() }
+        const result = post(target, x, true)
+        if (result.status !== 'ACCEPTED' || result.inputSeq !== undefined) { fail('move admission failed'); return }
+      }
+      if (post(target, total, false).status !== 'BACKPRESSURE') { fail('expected BACKPRESSURE') }
+    }).catch((error: Error): void => { fail(error.message) })
+  }
+
+  private runWorkerPerformanceProbe(layout: boolean, fallback: boolean): void {
+    const targetHz = fallback ? WORKER_GFX_FALLBACK_HZ : WORKER_PERF_TARGET_HZ
+    const runId = Date.now().toString() + '-' + (this.workerProbeEpoch + 1).toString()
+    if (layout) { AppStorage.setOrCreate('workerLayoutActive', true) }
+    let batch: WorkerPerfBatch | null = null
+    let baseline: InProcessHost | null = null
+    let host: WorkerHost | null = null
+    let actorStopped: (() => void) | null = null
+    let slotExited: (() => void) | null = null
+    let rejectLifecycle: ((error: Error) => void) | null = null
+    let rejectRun: ((error: Error) => void) | null = null
+    let cancelled = false
+    const interrupted = new Promise<void>((_resolve, reject): void => {
+      rejectRun = (error: Error): void => { reject(error) }
+    })
+    const fail = (reason: string): void => {
+      if (cancelled) { return }
+      cancelled = true
+      const error = new Error(reason)
+      batch?.cancel(reason)
+      rejectLifecycle?.(error)
+      rejectRun?.(error)
+    }
+    const check = (): void => {
+      if (cancelled) { throw new Error('probe cancelled') }
+    }
+    this.cancelWorkerPerf = fail
+    this.workerProbeTimer = setTimeout((): void => fail('probe timed out'), 45000)
+    const options: AcquireOptions = { mode: 'LIVE_EPHEMERAL', persistKey: '', seedState: '' }
+    const log = (line: string): void => hilog.info(DOMAIN, WORKER_PERF_TAG, '%{public}s', line)
+    const reportLayoutStartup = async (next: WorkerPerfBatch, label: string, acquireAt: number): Promise<void> => {
+      if (!layout) { return }
+      for (let attempt = 0; attempt < 120 && !cancelled && veraFrameLayoutProbe.apply === null; attempt++) {
+        await new Promise<void>((resolve): void => { setTimeout((): void => { resolve() }, 16) })
+      }
+      check()
+      if (veraFrameLayoutProbe.apply === null) { throw new Error('Probe renderer not mounted') }
+      const applyToFirstLayoutMs = await next.prepareLayout()
+      check()
+      log(JSON.stringify({ runId, event: 'layoutStartup', batch: label, applyToFirstLayoutMs,
+        acquireToFirstLayoutMs: Date.now() - acquireAt }))
+    }
+    const startSlot = async (label: string, flags: WorkerRuntimeFlags): Promise<WorkerHost> => {
+      check()
+      const epoch = ++this.workerProbeEpoch
+      const startNumber = ++workerProbeStarts
+      const startAt = StateLifecycleDiag.now()
+      const slot = new WorkerSlot(epoch, epoch, { baseDir: this.context.cacheDir, testMode: true }, {
+        onMessage: (message: Object): void => {
+          if (cancelled || this.workerProbe !== slot) { return }
+          const wireAt = Date.now()
+          try {
+            const currentBatch = batch
+            currentBatch?.capture(message, wireAt)
+            host?.receive(message)
+            currentBatch?.afterReceive()
+            if (!cancelled && message !== null && typeof message === 'object' &&
+                (message as Record<string, Object>)['type'] === 'STOPPED' &&
+                currentBatch !== null && host?.record(currentBatch.appId) === undefined) {
+              actorStopped?.()
+            }
+          } catch (error) { fail((error as Error).message) }
+        },
+        onFault: (reason: string): void => {
+          if (this.workerProbe !== slot) { return }
+          host?.workerFault(reason)
+          fail(reason)
+        },
+        onStuck: (): void => { if (this.workerProbe === slot) { fail('no onexit') } },
+        onTerminated: (code: number): void => {
+          if (this.workerProbe !== slot) { return }
+          this.workerProbe = null
+          if (!cancelled && code === 0 && slotExited !== null) { slotExited!() }
+          else if (!cancelled) { fail('unexpected Worker exit: ' + code.toString()) }
+        }
+      })
+      this.workerProbe = slot
+      const target = new WorkerHost(new WorkerProbeTransport(slot), flags, 0)
+      host = target
+      await slot.whenReady()
+      check()
+      log(JSON.stringify({ runId, event: 'slotStartup', slot: label, startNumber,
+        constructorToReadyMs: StateLifecycleDiag.elapsed(startAt), vmJournal: flags.vmJournal }))
+      return target
+    }
+    const stopSlot = async (): Promise<void> => {
+      const slot = this.workerProbe
+      if (slot === null) { throw new Error('missing Worker slot') }
+      await new Promise<void>((resolve, reject): void => {
+        slotExited = (): void => { resolve() }
+        rejectLifecycle = (error: Error): void => { reject(error) }
+        slot.terminate()
+      })
+      slotExited = null
+      rejectLifecycle = null
+      host = null
+      check()
+    }
+    const runWorker = async (target: WorkerHost, label: string, program: ProgramRef, gfx: boolean,
+        measure: boolean): Promise<void> => {
+      check()
+      const next = new WorkerPerfBatch('probe:' + label, true, gfx, fail, layout && measure, targetHz)
+      batch = next
+      const acquireAt = Date.now()
+      const handle = await target.acquire(next.appId, program, options, next.subscriber)
+      const readyAt = Date.now()
+      check()
+      log(JSON.stringify({ runId, event: 'actorStartup', batch: label,
+        acquireToFirstSubscriberMs: next.firstFrameAt(handle) - acquireAt, acquireToReadyMs: readyAt - acquireAt }))
+      if (measure) {
+        await reportLayoutStartup(next, label, acquireAt)
+        await next.run(handle, (h: ActorHandle, input: InputEvent): AdmissionResult => target.postInput(h, input))
+        check()
+        next.report(runId, label)
+      }
+      await new Promise<void>((resolve, reject): void => {
+        actorStopped = (): void => { resolve() }
+        rejectLifecycle = (error: Error): void => { reject(error) }
+        target.release(handle).catch((error: Error): void => { reject(error) })
+      })
+      check()
+      actorStopped = null
+      rejectLifecycle = null
+      batch = null
+    }
+    const runBaseline = async (program: ProgramRef, flags: WorkerRuntimeFlags, gfx: boolean = false): Promise<void> => {
+      check()
+      const current = store.runtimeFlags()
+      if (current.vmJournal !== flags.vmJournal || current.journalMode !== flags.journalMode) {
+        throw new Error('runtime flags changed before in-process baseline')
+      }
+      const local = new InProcessHost()
+      baseline = local
+      const label = fallback ? 'in-process-gfx-30hz' : (gfx ? 'in-process-gfx' : 'in-process-plain')
+      const next = new WorkerPerfBatch('probe:' + label, false, gfx, fail, layout, targetHz)
+      batch = next
+      const acquireAt = Date.now()
+      const handle = await local.acquire(next.appId, program, options, next.subscriber)
+      const readyAt = Date.now()
+      check()
+      log(JSON.stringify({ runId, event: 'actorStartup', batch: label,
+        acquireToFirstSubscriberMs: next.firstFrameAt(handle) - acquireAt, acquireToReadyMs: readyAt - acquireAt }))
+      await reportLayoutStartup(next, label, acquireAt)
+      await next.run(handle, (h: ActorHandle, input: InputEvent): AdmissionResult => local.postInput(h, input),
+        gfx ? (h: ActorHandle, draws: DrawRequest[]): AdmissionResult => local.requestDraw(h, draws) : null)
+      check()
+      next.report(runId, label)
+      await local.release(handle)
+      await local.dispose()
+      baseline = null
+      batch = null
+      check()
+    }
+    const run = async (): Promise<void> => {
+      const current = store.runtimeFlags()
+      const flags: WorkerRuntimeFlags = { vmJournal: current.vmJournal, journalMode: current.journalMode }
+      log(JSON.stringify({ runId, event: 'begin', inputsPerBatch: WORKER_PERF_COUNT, targetHz,
+        maxOutstanding: 1, endpoint: layout ? 'arkui-layout' : 'subscriber',
+        moduleCache: 'not observed', frameBytes: 'UTF-8 view and gfx strings only', vmJournal: flags.vmJournal }))
+      const plain = workerPerfProgram(false, layout)
+      const gfx = workerPerfProgram(true, layout)
+      if (fallback) {
+        await runBaseline(gfx, flags, true)
+        const slot = await startSlot('fallback-slot', flags)
+        await runWorker(slot, 'fallback-slot-plain', plain, false, false)
+        await runWorker(slot, 'loaded-worker-gfx-30hz', gfx, true, true)
+        await stopSlot()
+        return
+      }
+      const firstLabel = workerProbeStarts === 0 ? 'first-probe-slot' : 'later-probe-slot'
+      const first = await startSlot(firstLabel, flags)
+      await runWorker(first, 'new-slot-plain', plain, false, true)
+      await runWorker(first, 'loaded-worker-plain', plain, false, layout)
+      await stopSlot()
+      await runBaseline(plain, flags)
+      if (layout) { await runBaseline(gfx, flags, true) }
+      const fresh = await startSlot('fresh-slot-after-exit', flags)
+      await runWorker(fresh, 'fresh-slot-after-exit-plain', plain, false, false)
+      await runWorker(fresh, 'loaded-worker-gfx', gfx, true, true)
+      await stopSlot()
+    }
+    Promise.race([interrupted, run()]).then((): void => {
+      if (!cancelled) { log(JSON.stringify({ runId, event: 'end', outcome: 'complete' })) }
+    }, (error: Error): void => {
+      fail(error.message)
+      hilog.error(DOMAIN, WORKER_PERF_TAG, '%{public}s', JSON.stringify({ runId, event: 'end',
+        outcome: 'failed', reason: error.message }))
+    }).finally((): void => {
+      this.clearWorkerProbeTimer()
+      this.cancelWorkerPerf = null
+      if (layout) { AppStorage.setOrCreate('workerLayoutActive', false) }
+      rejectRun = null
+      batch?.cancel('probe finished')
+      host?.workerFault('probe finished')
+      if (this.workerProbe?.state() === 'TERMINATED') { this.workerProbe = null }
+      else { this.workerProbe?.terminate() }
+      baseline?.dispose().catch((): void => {})
+    })
   }
 
   /**
@@ -943,6 +2010,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.cancelWorkerPerf?.('ability destroyed')
+    this.clearWorkerProbeTimer()
     this.workerProbe?.terminate()
     this.workerProbe = null
     this.widgetActionCleanup?.()

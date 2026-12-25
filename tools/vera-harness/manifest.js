@@ -16,6 +16,7 @@ const families = [
   ['host-effects-', 'runtime'],
   ['app-actor-', 'runtime'],
   ['runtime-', 'runtime'],
+  ['worker-host-', 'runtime'],
   ['stage-trace-', 'runtime'],
   ['offline-baseline-', 'runtime'],
   ['state-carry-', 'runtime'],

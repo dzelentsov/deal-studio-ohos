@@ -116,7 +116,7 @@ function pendingNavigationEdit() {
     assert(slowTicker.isCurrent())
     const before = (await state()).fields.get('count').value
     pendingNavigationEdit(); fire(slowId)
-    assert(record.mailbox.some(entry => entry.kind === 'TICK_FIRING' && entry.tickerFiring?.ticker === slowTicker && entry.key === slowId),
+    assert(record.mailbox.snapshot().some(entry => entry.kind === 'TICK_FIRING' && entry.tickerFiring?.ticker === slowTicker && entry.key === slowId),
       'actor timer enqueues a firing for the preview subscriber')
     await settle()
     assert.equal((await state()).fields.get('screen').value, 'b')
@@ -141,7 +141,7 @@ function pendingNavigationEdit() {
       const navigation = runtime.postInput(p.handle, p.inputEvent(p.captureFieldAction('go', number(0))))
       assert.equal(navigation.status, 'ACCEPTED')
       fire(id)
-      const firings = record.mailbox.filter(entry => entry.kind === 'HOT_TICK')
+      const firings = record.mailbox.snapshot().filter(entry => entry.kind === 'HOT_TICK')
       assert.equal(firings.length, 1, 'host queues the hot tick behind navigation')
       assert.equal(firings[0].tickerFiring?.ticker, ticker)
       assert.equal(firings[0].key, id)

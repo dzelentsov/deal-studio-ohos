@@ -334,7 +334,7 @@ async function test(name,fn){try{const observed=await fn();checks.push({name,sta
        controller.appForeground=false;controller.onForegroundChanged()
        const stateBefore=await snapshot(), snapshotsBefore=snapshots.length
        now+=timer.interval;timer.callback()
-       assert(!record.mailbox.some(entry=>entry.kind==='HOT_TICK'&&entry.key===tickerId),
+       assert(!record.mailbox.snapshot().some(entry=>entry.kind==='HOT_TICK'&&entry.key===tickerId),
          'the actor skips a hot firing before admission while the preview is in the background')
       await runtime.whenIdle()
       assert.equal(await snapshot(),stateBefore);assert.equal(snapshots.length,snapshotsBefore)

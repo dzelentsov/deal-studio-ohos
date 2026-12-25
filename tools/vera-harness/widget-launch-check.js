@@ -60,6 +60,7 @@ function fixture(options = {}) {
       contextConstant: { Scenarios: { SCENARIO_MOVE_MISSION_TO_FRONT: 1, SCENARIO_SHOW_ABILITY: 2,
         SCENARIO_BACK_TO_CALLER_ABILITY_WITH_RESULT: 4 } } },
     '@kit.ArkTS': { util: {
+      TextEncoder,
       Base64Helper: class { decodeSync(value) { return Buffer.from(value, 'base64'); } },
       TextDecoder: { create: () => ({ decodeToString: value => value.toString('utf8') }) }
     } },
@@ -82,8 +83,14 @@ function fixture(options = {}) {
       return runtimeHost;
     } } },
     '../runtime/WorkerSlot': { WorkerSlot: options.workerSlot },
+    '../runtime/WorkerHost': { WorkerHost: class {
+      constructor() { assert.fail('Widget launch must not construct a WorkerHost'); }
+    } },
+    '../runtime/HostPolicy': loadSource(path.join(sourceRoot, 'runtime/HostPolicy.ets')),
+    '../runtime/WidgetFrameDigest': loadSource(path.join(sourceRoot, 'runtime/WidgetFrameDigest.ets')),
     '@kit.PerformanceAnalysisKit': { hilog: { info: options.onInfo || (() => {}), warn() {}, error(...args) { errors.push(args); } } },
     '../components/LaunchTrust': loadSource(path.join(sourceRoot, 'components/LaunchTrust.ets')),
+    '../components/VeraPreview': { veraFrameLayoutProbe: { apply: null, activeSurface: null, onLayout: null } },
     '../runtime/trace/StageTrace': options.trace || loadSource(path.join(sourceRoot, 'runtime/trace/StageTrace.ets')),
     '../vera/AppNavigation': navigation,
     '../vera/ProjectStore': { store },
@@ -129,11 +136,12 @@ function fixture(options = {}) {
     }
   };
   const mod = { exports: {} };
-  new Function('require', 'module', 'exports', 'LocalStorage', 'AppStorage', compiled.outputText)(name => {
+  const WorkerPerfBatch = new Function('require', 'module', 'exports', 'LocalStorage', 'AppStorage', 'setTimeout',
+    'Date', compiled.outputText + '\nreturn WorkerPerfBatch;')(name => {
     if (Object.hasOwn(dependencies, name)) { return dependencies[name]; }
     if (name === '@kit.ArkUI' || name.startsWith('../vera/')) { return {}; }
     throw Error('Unexpected ability dependency: ' + name);
-  }, mod, mod.exports, LocalStorage, { setOrCreate() {} });
+  }, mod, mod.exports, LocalStorage, { setOrCreate() {} }, options.setTimeout || setTimeout, options.date || Date);
   const ability = new mod.exports.default();
   ability.context = { filesDir: '/fixture/files', async setOnNewWantSkipScenarios() {} };
   ability.callee = {};
@@ -248,7 +256,7 @@ function fixture(options = {}) {
     }
     return request;
   }
-  return { ability, createStage, idle, launch, reads, errors, events, stages, initialization,
+  return { ability, WorkerPerfBatch, createStage, idle, launch, reads, errors, events, stages, initialization,
     readCommitted: appId => committedReader(appId), appRefreshCovers: appId => refreshCoverage(appId) };
 }
 async function ready(options = {}) {
