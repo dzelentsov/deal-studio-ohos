@@ -15,6 +15,10 @@ export const SURFACE_RESUME_ELAPSED_CAP_MS: number = 1000
 /** A TICK_DUE request not completed in time is dropped; ticker elapsed stays accumulated. */
 export const TICK_FLUSH_TIMEOUT_MS: number = 2000
 
+/** Worker mailbox credits of §6.3: UI-origin non-critical and critical partitions. */
+export const MAILBOX_INPUT_SLOTS: number = 224
+export const MAILBOX_CRITICAL_SLOTS: number = 16
+
 /** Worker protocol version of §5.1/§5.2; a HELLO with any other value ends the slot with PROTOCOL_MISMATCH. */
 export const PROTOCOL_VERSION: number = 2
 
@@ -24,6 +28,11 @@ export const GRACEFUL_TERMINATE_TIMEOUT_MS: number = 2000
 /** Diagnostic only: after this the slot is reported stuck; it never becomes TERMINATED without onexit (P-1). */
 export const FORCE_TERMINATE_TIMEOUT_MS: number = 5000
 export const IDLE_WORKER_TTL_MS: number = 30000
+/** §7.3: an actor with no leases stays IDLE for 5 s before QUIESCE; a compatible acquire cancels it. */
+export const WORKER_IDLE_GRACE_MS: number = 5000
+export const FRAME_GATE_TIMEOUT_MS: number = 2000
+export const MAX_HELD_FRAME_MESSAGES: number = 256
+export const FRAME_OVERSIZE_WARNING_MS: number = 5000
 
 /** §5.1/§5.4 placement: one current Worker; quarantined Workers leave placement and are capped at 1. */
 export const MAX_WORKERS: number = 1

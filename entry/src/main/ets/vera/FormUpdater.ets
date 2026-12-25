@@ -7,6 +7,7 @@ import type { AcquireOptions, ProgramRef } from '../runtime/shared/Messages'
 import { deserializeVbc2 } from './VeraInterpreter'
 import { WidgetActionValidationError } from '../runtime/WidgetActionValidation'
 import { veraStateStamp } from './VeraStateStamp'
+import { programHashOf } from '../runtime/WidgetFrameDigest'
 import { formBindings, refreshFormBindings, setFormRegistryChanged } from './FormBindings'
 import { strictFormRefresh, formRenderNow, FORM_RENDER_BUDGET_MS } from './LiveFormService'
 import { AbilityContext } from './VeraPermissions'
@@ -193,7 +194,7 @@ export async function resolveAppRefreshTarget(projectId: string, isCurrent: () =
     const vbc2 = version.vbc2
     const appId = projectId + '/' + versionId
     if (appId !== targetId || !declaresWidgetRefresh(appId, vbc2)) { return null }
-    const program: ProgramRef = { vbc2: vbc2, stamp: veraStateStamp(vbc2) }
+    const program: ProgramRef = { vbc2: vbc2, stamp: veraStateStamp(vbc2), programHash: programHashOf(vbc2) }
     const options: AcquireOptions = { mode: 'LIVE_PERSISTENT', persistKey: appId, seedState: '' }
     const current = (): boolean => {
       if (!isCurrent()) { return false }

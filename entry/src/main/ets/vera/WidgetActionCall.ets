@@ -13,6 +13,7 @@ import { holdSourceCard, prepareWidgetActionFrame, refreshWidgetActionTarget, re
 import type { SourceCardHold } from './FormUpdater'
 import { store } from './ProjectStore'
 import { veraStateStamp } from './VeraStateStamp'
+import { programHashOf } from '../runtime/WidgetFrameDigest'
 import { SOURCE_TARGET, sourceFetch } from './VeraSource'
 import { hilog } from '@kit.PerformanceAnalysisKit'
 
@@ -148,7 +149,8 @@ async function enqueueWidgetAction(host: InProcessHost, event: WidgetActionEvent
     store.getVersion(projectId, action.versionId)?.vbc2 === version.vbc2
   if (!current()) { return reject('INACTIVE') }
   try { store.assertStateAdmission(action.appId) } catch { return reject('ACTOR_UNAVAILABLE') }
-  const program: ProgramRef = { vbc2: version.vbc2, stamp: veraStateStamp(version.vbc2) }
+  const program: ProgramRef = { vbc2: version.vbc2, stamp: veraStateStamp(version.vbc2),
+    programHash: programHashOf(version.vbc2) }
   const options: AcquireOptions = { mode: 'LIVE_PERSISTENT', persistKey: action.appId, seedState: '' }
   const dependencies = new CallWidgetActionDependencies(action, active, current, diagnostic)
   const result = await host.acquireWidgetAction(program, options, action, dependencies, 'CALL_BEST_EFFORT')

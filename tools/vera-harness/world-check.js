@@ -49,6 +49,7 @@ const worldRetained = {
     'runtime/shared/FrameBuilder.ets': '339bfd0b78de6240e32e5a5cb25d7504aa74b228a3f71cc57dc947373fcbb841',
     'runtime/shared/Messages.ets': 'ae8f8e064d357d7a761386023b204a0900d6b391246106a088a18b0851d6752e',
     'vera/agent/AgentSurface.ets': '35e117360d2c8a754c8c887fc9bd2ab9abfe5487ab3e6d64951e2d04c4a216c4',
+    'runtime/worker/WorkerRuntime.ets': '539d4ecbdb3ad4003e1760575ea01141459eb5ba4eadee46c66bd8395e897108',
     'vera/VeraCompiler.ets': '4ad8bcf9477c47561618e4053d5c6da611a0222ece5db1406a3605a0a65840f1',
     'vera/VeraLocomotion.ets': 'c84270ffc984e7c9c3c6fd8b9ed9fbc8ba62ea595906d605f01eb1acadaecd67',
     'vera/VeraLook3D.ets': '97a287ab41223edf8c13b95da2db4f869bd33060069a85425c719c561cbc5ce3',

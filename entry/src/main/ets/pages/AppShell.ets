@@ -9,11 +9,13 @@ import { ChatPage } from './ChatPage'
 import { AppsPage } from './AppsPage'
 import { WidgetBindPage } from './WidgetBindPage'
 import { SettingsPage } from './SettingsPage'
+import { VeraPreview, veraFrameLayoutProbe } from '../components/VeraPreview'
 
 @Entry({ useSharedStorage: true })
 @Component
 struct AppShell {
   @LocalStorageLink('navigationSession') session: AppNavigationSession = new AppNavigationSession()
+  @StorageLink('workerLayoutActive') workerLayoutActive: boolean = false
   @Provide('navPathStack') pathStack: NavPathStack = new NavPathStack();
 
   aboutToAppear(): void {
@@ -51,11 +53,19 @@ struct AppShell {
   build() {
     // Keep the Navigation body empty.
     // The launch route adds the 'library' screen (Index) to the path stack.
-    Navigation(UIUtils.getTarget(this.pathStack)) {
-      // Leave empty to avoid conflicting root rendering.
+    Stack() {
+      Navigation(UIUtils.getTarget(this.pathStack)) {
+        // Leave empty to avoid conflicting root rendering.
+      }
+      .mode(NavigationMode.Stack)
+      .hideNavBar(true)
+      .navDestination(this.destination)
+      .visibility(this.workerLayoutActive ? Visibility.Hidden : Visibility.Visible)
+      if (this.workerLayoutActive) {
+        VeraPreview({ frameLayoutProbe: veraFrameLayoutProbe })
+      }
     }
-    .mode(NavigationMode.Stack)
-    .hideNavBar(true)
-    .navDestination(this.destination)
+    .width('100%')
+    .height('100%')
   }
 }

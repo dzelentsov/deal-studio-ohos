@@ -12,6 +12,7 @@
 
 import { VeraUiNode, formatVeraNumber, formatVeraClock, formatVeraDate, unitAfter, keepUnits } from '../vera/VeraUi'
 import { veraStateStamp } from '../vera/VeraStateStamp'
+import { programHashOf } from '../runtime/WidgetFrameDigest'
 import { LengthMetrics, mediaquery, matrix4 } from '@kit.ArkUI'
 
 import { catalogKinds } from '../vera/VeraUiCatalog'
@@ -397,9 +398,54 @@ export class VeraPreviewController {
   }
 }
 
+export class VeraFrameLayoutProbe {
+  apply: ((frame: UiFrame, first: boolean) => void) | null = null
+  activeSurface: (() => number) | null = null
+  onLayout: ((inputSeq: number) => void) | null = null
+}
+
+export const veraFrameLayoutProbe: VeraFrameLayoutProbe = new VeraFrameLayoutProbe()
+
 @Component
 export struct VeraPreview {
   controller: VeraPreviewController | null = null
+  frameLayoutProbe: VeraFrameLayoutProbe | null = null
+  private probeSpacerVp: number = -1
+  private probeLayoutSeq: number = -1
+  private probePaints: number = 0
+
+  private readonly probeApply: (frame: UiFrame, first: boolean) => void = (frame, first): void => {
+    if (this.disposed || frame.view === null) { throw new Error('Probe renderer is not ready') }
+    if (first) {
+      this.resetPublicationLineage()
+      this.publicationAppId = ''
+      this.liveRoot = null
+      this.programId++
+    }
+    const paintedBefore = this.probePaints
+    this.acceptFrame(frame)
+    if (this.lastFrameSeq !== frame.frameSeq || this.liveRoot === null || this.error !== '' ||
+        this.probePaints - paintedBefore !== frame.gfx.length) {
+      throw new Error('Probe renderer did not apply frame: ' + this.error)
+    }
+    const spacer = this.liveRoot!.children.find((node: LiveNode): boolean => node.kind === 'spacer')
+    if (spacer === undefined) { throw new Error('Probe layout spacer missing') }
+    this.probeSpacerVp = spacerSize(this.t(), spacer.style)
+    this.probeLayoutSeq = frame.appliedSeq
+  }
+
+  private readonly probeSurface: () => number = (): number => {
+    const node = this.liveSurfaces[0]
+    const box = node === undefined ? undefined : this.surfaces.get(node)
+    return box !== undefined && box.ready && box.visible && box.width > 0 && box.height > 0 ? this.surfaceRevision : 0
+  }
+
+  private observeProbeSpacer(area: Area): void {
+    if (this.probeLayoutSeq < 0 || Math.abs(Number(area.height) - this.probeSpacerVp) > 1) { return }
+    const seq = this.probeLayoutSeq
+    this.probeLayoutSeq = -1
+    this.frameLayoutProbe?.onLayout?.(seq)
+  }
   private captureFields: () => Promise<string> = (): Promise<string> => {
     let generation = this.acquireGeneration
     let loadGeneration = this.loadGeneration
@@ -844,6 +890,13 @@ export struct VeraPreview {
       this.error = 'Renderer is missing: ' + missing.join(', ')
     }
     this.watchDarkMode()
+    if (this.frameLayoutProbe !== null) {
+      this.activeOptions = { mode: 'LIVE_EPHEMERAL', persistKey: '', seedState: '' }
+      this.probeLayoutSeq = -1
+      this.frameLayoutProbe!.apply = this.probeApply
+      this.frameLayoutProbe!.activeSurface = this.probeSurface
+      return
+    }
     this.load()
     if (this.controller !== null) { this.controller!.attach(this.captureFields) }
   }
@@ -1024,7 +1077,7 @@ export struct VeraPreview {
       await teardown
       if (!this.activationCurrent(generation) || this.disposed || loadGeneration !== this.loadGeneration) { return }
     }
-    let program: ProgramRef = { vbc2: this.vbc2, stamp: this.stamp() }
+    let program: ProgramRef = { vbc2: this.vbc2, stamp: this.stamp(), programHash: programHashOf(this.vbc2) }
     let options = this.actorOptions()
     if (this.handle !== null && this.activeProgram === program.vbc2 &&
         this.activeOptions.mode === options.mode && this.activeOptions.persistKey === options.persistKey) {
@@ -1169,7 +1222,8 @@ export struct VeraPreview {
               this.subscriber = this.createSubscriber(generation)
               this.resetPublicationLineage()
               let restored = await this.runtime.acquire(originalAppId,
-                { vbc2: originalProgram, stamp: veraStateStamp(originalProgram) }, originalOptions, this.subscriber!)
+                { vbc2: originalProgram, stamp: veraStateStamp(originalProgram), programHash: programHashOf(originalProgram) },
+                originalOptions, this.subscriber!)
               if (!this.activationCurrent(generation) || this.disposed) {
                 restoredBinding.failBinding()
                 await this.runtime.release(restored, { saveState: false })
@@ -1596,6 +1650,10 @@ export struct VeraPreview {
   aboutToDisappear(): void {
     this.mountRequested = false
     if (this.disposed) { return }
+    if (this.frameLayoutProbe !== null) {
+      this.frameLayoutProbe!.apply = null
+      this.frameLayoutProbe!.activeSurface = null
+    }
     if (this.controller !== null) { this.controller!.detach(this.captureFields) }
     let generation = this.acquireGeneration
     let saveState = (this.hadWorlds || this.worlds.size > 0 || this.liveSurfaces.length > 0) &&
@@ -1765,7 +1823,8 @@ export struct VeraPreview {
       for (let value of frame.gfx) {
         let gfx = value as PreviewGfx
         if (gfx.surfaceRevision !== this.surfaceRevision) { continue }
-        let node = this.liveSurfaces[gfx.nodeId]
+        let node = this.frameLayoutProbe === null ? this.liveSurfaces[gfx.nodeId] :
+          this.liveSurfaces.find((surface: LiveNode): boolean => this.nodeIds.get(surface) === gfx.nodeId)
         if (node !== undefined && this.isLiveNode(node)) { this.paintSurfaceFrame(node, gfx.ops) }
       }
       this.frameSplit[0] += frame.timing[0] || 0
@@ -2288,6 +2347,7 @@ export struct VeraPreview {
       paintGfx(box.ctx, ops, this.t(), box.width, box.height, node.minimum, node.maximum, this.getUIContext().vp2px(1), node.style === 'clear',
         false, this.partPoses(box, ops, paintAt), paintAt)
       this.frameSplit[2] += Date.now() - paintAt
+      if (this.frameLayoutProbe !== null) { this.probePaints++ }
       StageTrace.emit(this.traceOwner, 'DRAW', { nodeId: this.liveSurfaces.indexOf(node), result: 'OK' })
     } catch (e) {
       StageTrace.emit(this.traceOwner, 'ERROR', { kind: 'DRAW' })
@@ -5824,6 +5884,7 @@ export struct VeraPreview {
         Blank()
           .height(parentKind === 'row' ? 0 : spacerSize(this.t(), node.style))
           .width(parentKind === 'row' ? spacerSize(this.t(), node.style) : 0)
+          .onAreaChange((_old: Area, now: Area) => { if (this.frameLayoutProbe !== null) { this.observeProbeSpacer(now) } })
       }
     } else if (node.kind === 'field') {
       Column({ space: this.t().gapTight }) {

@@ -57,8 +57,12 @@ function view(state: AppState): ui.View {
     ui.Ticker("default", "s", 1000, true, "onSlow")]);
 }
 `
-const program = { vbc2: compileVeraSource(source, 'a.vera').vbc2, stamp: 'a' }
-const changed = { vbc2: compileVeraSource(source.replace('{n: 0}', '{n: 1}'), 'b.vera').vbc2, stamp: 'b' }
+function compileProgram(source, name, stamp) {
+  const { vbc2 } = compileVeraSource(source, name)
+  return { vbc2, stamp, programHash: 'sha256:' + require('node:crypto').createHash('sha256').update(vbc2).digest('hex') }
+}
+const program = compileProgram(source, 'a.vera', 'a')
+const changed = compileProgram(source.replace('{n: 0}', '{n: 1}'), 'b.vera', 'b')
 const options = { mode: 'LIVE_EPHEMERAL', persistKey: '', seedState: '' }
 const traces = []
 StageTrace.emit = (_owner, event, fields) => {

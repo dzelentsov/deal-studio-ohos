@@ -40,7 +40,8 @@ class FakeThreadWorker {
       if (message.type === 'HELLO') message = {...message, protocol: this.protocol}
       if (message.type === 'READY_WORKER' && !this.autoReady) return
       setTimeout(() => this.deliver(message), 0)
-    }}
+    }, postMessageWithSharedSendable: message => setTimeout(() => this.deliver(message), 0),
+    postFrame: message => setTimeout(() => this.deliver(message), 0)}
     if (FakeThreadWorker.loadEntry) {
       loadSource(path.join(sourceRoot, 'runtime/worker/WorkerEntry.ets'))
       evaluatingEntry = false
@@ -162,7 +163,7 @@ test('slot handshake, echo, receive decode fault, and TERMINATED only after onex
   await wait(5)
   assert.deepEqual(messages[0], {type: 'TEST_ECHO', id: 3, payload: 'slot echo'})
   worker.port.onmessageerror()
-  await wait(5)
+  await wait(20)
   assert.deepEqual(faults, ['HOST_WORKER_MESSAGE_ERROR'])
   assert.equal(messages.length, 1)
   assert.equal(slot.state(), 'TERMINATED')
@@ -175,18 +176,21 @@ test('a lifecycle fault is counted and logged once without raw error data', asyn
   const slot = new WorkerSlot(3, 5, options(), {onFault: reason => faults.push(reason)})
   await slot.whenReady()
   const worker = FakeThreadWorker.instances[0]
-  const event = {lineno: 7, colno: 9, message: 'private error text', filename: 'private path', error: {secret: 'secret'}}
+  const event = {lineno: 7, colno: 9, message: 'private error text',
+    filename: 'C:\\private\\WorkerEntry.ets?token=private', error: {secret: 'secret'}}
   const original = console.error
   try {
     console.error = (...args) => logs.push(args)
     worker.onAllErrors(event)
     worker.onAllErrors(event)
   } finally { console.error = original }
-  assert.deepEqual(logs, [['VERA-WORKER HOST_WORKER_LIFECYCLE_ERROR slotId=3 workerEpoch=5 line=7 column=9']])
+  assert.deepEqual(logs, [
+    ['VERA-WORKER HOST_WORKER_LIFECYCLE_ERROR slotId=3 workerEpoch=5 file=WorkerEntry.ets line=7 column=9']
+  ])
   assert.equal(slot.allErrorCount(), 1)
   assert.deepEqual(faults, ['HOST_WORKER_LIFECYCLE_ERROR'])
   assert.equal(slot.state(), 'TERMINATING')
-  await wait(5)
+  await wait(20)
   assert.equal(slot.state(), 'TERMINATED')
 })
 
@@ -200,7 +204,7 @@ test('a protocol mismatch faults and quarantines the slot', async () => {
   assert.equal(fault, 'PROTOCOL_MISMATCH')
   assert.equal(slot.state(), 'TERMINATING')
   assert.deepEqual(pool.quarantinedEpochs(), [1])
-  await wait(5)
+  await wait(20)
   assert.equal(slot.state(), 'TERMINATED')
   assert.equal(pool.quarantineCount(), 0)
 })
@@ -244,11 +248,22 @@ test('a stuck slot is reported stuck but never becomes TERMINATED without onexit
   await slot.whenReady()
   const worker = FakeThreadWorker.instances[0]
   worker.stuck = true
-  worker.onerror()
-  assert.deepEqual(observed, ['terminating', 'HOST_WORKER_ERROR'])
-  assert.equal(worker.terminated, true)
-  assert.equal(slot.state(), 'TERMINATING')
-  await wait(40)
+  const logs = []
+  const original = console.error
+  try {
+    console.error = message => { if (message.startsWith('VERA-WORKER ')) logs.push(message) }
+    worker.onerror({filename: '/private/unsafe\nname.ets', lineno: 7})
+    assert.deepEqual(observed, ['terminating', 'HOST_WORKER_ERROR'])
+    assert.equal(worker.terminated, true)
+    assert.equal(slot.state(), 'TERMINATING')
+    assert.equal(slot.isStuck(), false)
+    assert.deepEqual(logs, ['VERA-WORKER HOST_WORKER_ERROR slotId=1 workerEpoch=1 line=7'])
+    await wait(40)
+  } finally { console.error = original }
+  assert.deepEqual(logs, [
+    'VERA-WORKER HOST_WORKER_ERROR slotId=1 workerEpoch=1 line=7',
+    'VERA-WORKER HOST_WORKER_STUCK slotId=1 workerEpoch=1'
+  ])
   assert.deepEqual(stuck, {slotId: 1, epoch: 1})
   assert.equal(slot.isStuck(), true)
   assert.equal(slot.state(), 'TERMINATING')
@@ -265,7 +280,10 @@ test('the pool replaces once, refuses a third Worker, and frees a late onexit en
     onNativeExit: (code, slotId, epoch) => {
       nativeExits.push({code, slotId, epoch, current: pool.slot()?.epoch(), quarantined: pool.quarantinedEpochs()})
     },
-    onMessage: message => { messages.push(message) }
+    onMessage: message => {
+      messages.push(message)
+      if (message.type === 'STOPPED') pool.slot()?.drained()
+    }
   })
   const first = pool.ensure(options())
   assert(first !== null)
@@ -320,7 +338,18 @@ test('the pool replaces once, refuses a third Worker, and frees a late onexit en
     {code: 7, slotId: 2, epoch: 2, current: 3, quarantined: []}
   ])
   assert.deepEqual(exits, [])
-  third.terminate()
+  const thirdWorker = FakeThreadWorker.instances[2]
+  third.shutdown()
+  assert.equal(third.state(), 'DRAINING')
+  assert.equal(pool.canPlace(), false)
+  assert.equal(third.post({type: 'INPUT'}), false)
+  assert.equal(third.post({type: 'QUIESCE'}), true)
+  assert.equal(thirdWorker.posted.at(-1).type, 'QUIESCE')
+  thirdWorker.deliver({type: 'FRAME'})
+  assert.deepEqual(messages, [])
+  thirdWorker.deliver({type: 'STOPPED'})
+  assert.deepEqual(messages, [{type: 'STOPPED'}])
+  assert.equal(third.state(), 'TERMINATING')
   await wait(5)
   assert.equal(third.state(), 'TERMINATED')
 })

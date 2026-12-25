@@ -1,6 +1,7 @@
 import worker, { ThreadWorkerGlobalScope } from '@ohos.worker'
 import { WorkerRuntime } from './WorkerRuntime'
 import type { WorkerRuntimePort } from './WorkerRuntime'
+import type { FrameEnvelope } from '../shared/FrameCodec'
 
 // ArkTS uses nominal typing: the platform scope is adapted explicitly instead of being passed structurally.
 class WorkerPortAdapter implements WorkerRuntimePort {
@@ -14,6 +15,10 @@ class WorkerPortAdapter implements WorkerRuntimePort {
     } catch (error) {
       throw error as Error
     }
+  }
+
+  postFrame(frame: FrameEnvelope): void {
+    this.target.postMessageWithSharedSendable(frame)
   }
 }
 

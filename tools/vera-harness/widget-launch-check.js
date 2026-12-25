@@ -60,6 +60,7 @@ function fixture(options = {}) {
       contextConstant: { Scenarios: { SCENARIO_MOVE_MISSION_TO_FRONT: 1, SCENARIO_SHOW_ABILITY: 2,
         SCENARIO_BACK_TO_CALLER_ABILITY_WITH_RESULT: 4 } } },
     '@kit.ArkTS': { util: {
+      TextEncoder,
       Base64Helper: class { decodeSync(value) { return Buffer.from(value, 'base64'); } },
       TextDecoder: { create: () => ({ decodeToString: value => value.toString('utf8') }) }
     } },
@@ -82,8 +83,14 @@ function fixture(options = {}) {
       return runtimeHost;
     } } },
     '../runtime/WorkerSlot': { WorkerSlot: options.workerSlot },
+    '../runtime/WorkerHost': { WorkerHost: class {
+      constructor() { assert.fail('Widget launch must not construct a WorkerHost'); }
+    } },
+    '../runtime/HostPolicy': loadSource(path.join(sourceRoot, 'runtime/HostPolicy.ets')),
+    '../runtime/WidgetFrameDigest': loadSource(path.join(sourceRoot, 'runtime/WidgetFrameDigest.ets')),
     '@kit.PerformanceAnalysisKit': { hilog: { info: options.onInfo || (() => {}), warn() {}, error(...args) { errors.push(args); } } },
     '../components/LaunchTrust': loadSource(path.join(sourceRoot, 'components/LaunchTrust.ets')),
+    '../components/VeraPreview': { veraFrameLayoutProbe: { apply: null, activeSurface: null, onLayout: null } },
     '../runtime/trace/StageTrace': options.trace || loadSource(path.join(sourceRoot, 'runtime/trace/StageTrace.ets')),
     '../vera/AppNavigation': navigation,
     '../vera/ProjectStore': { store },
@@ -129,11 +136,12 @@ function fixture(options = {}) {
     }
   };
   const mod = { exports: {} };
-  new Function('require', 'module', 'exports', 'LocalStorage', 'AppStorage', compiled.outputText)(name => {
+  const WorkerPerfBatch = new Function('require', 'module', 'exports', 'LocalStorage', 'AppStorage', 'setTimeout',
+    'Date', compiled.outputText + '\nreturn WorkerPerfBatch;')(name => {
     if (Object.hasOwn(dependencies, name)) { return dependencies[name]; }
     if (name === '@kit.ArkUI' || name.startsWith('../vera/')) { return {}; }
     throw Error('Unexpected ability dependency: ' + name);
-  }, mod, mod.exports, LocalStorage, { setOrCreate() {} });
+  }, mod, mod.exports, LocalStorage, { setOrCreate() {} }, options.setTimeout || setTimeout, options.date || Date);
   const ability = new mod.exports.default();
   ability.context = { filesDir: '/fixture/files', async setOnNewWantSkipScenarios() {} };
   ability.callee = {};
@@ -248,7 +256,7 @@ function fixture(options = {}) {
     }
     return request;
   }
-  return { ability, createStage, idle, launch, reads, errors, events, stages, initialization,
+  return { ability, WorkerPerfBatch, createStage, idle, launch, reads, errors, events, stages, initialization,
     readCommitted: appId => committedReader(appId), appRefreshCovers: appId => refreshCoverage(appId) };
 }
 async function ready(options = {}) {
@@ -652,6 +660,60 @@ async function test(name, run) {
     f.ability.onNewWant(want, uiLaunch);
     f.ability.onDestroy();
     assert.equal(slots[2].terminated, true);
+  });
+  await test('The pointer burst probe is opt-in and limited to trusted native launches', () => {
+    const f = fixture();
+    const want = { parameters: { veraWorkerProbe: '5' } };
+    let starts = 0;
+    f.ability.runWorkerPointerBurstProbe = () => { starts++; };
+    f.ability.onCreate({ parameters: { ...want.parameters, 'ohos.aafwk.param.callerUid': 10000 } }, uiLaunch);
+    f.ability.onNewWant(want, callLaunch);
+    f.ability.onNewWant({ parameters: {} }, uiLaunch);
+    assert.equal(starts, 0);
+    f.ability.onNewWant(want, uiLaunch);
+    assert.equal(starts, 1);
+  });
+  await test('Only a trusted native launch can select the 30 Hz graphics probe', () => {
+    const f = fixture();
+    const starts = [];
+    f.ability.runWorkerPerformanceProbe = (...args) => { starts.push(args); };
+    const want = { parameters: { veraWorkerProbe: '6' } };
+    f.ability.onCreate({ parameters: { ...want.parameters, 'ohos.aafwk.param.callerUid': 10000 } }, uiLaunch);
+    f.ability.onNewWant(want, callLaunch);
+    f.ability.onNewWant({ parameters: {} }, uiLaunch);
+    assert.deepEqual(starts, []);
+    for (const mode of ['3', '4', '6']) {
+      f.ability.onNewWant({ parameters: { veraWorkerProbe: mode } }, uiLaunch);
+    }
+    assert.deepEqual(starts, [[false, false], [true, false], [true, true]]);
+  });
+  await test('30 Hz probe paces serial inputs and reports layout and VM-adjusted deadlines separately', () => {
+    const delays = [], records = [];
+    let uptime = 112;
+    const f = fixture({ date: { now: () => 1012 }, trace: { StateLifecycleDiag: { now: () => uptime } },
+      setTimeout: (_send, delay) => delays.push(delay), onInfo: (...args) => records.push(JSON.parse(args.at(-1))) });
+    const legacy = new f.WorkerPerfBatch('legacy', false, false, assert.fail, true);
+    legacy.sendNext = () => {};
+    legacy.lastPostAt = 1000;
+    legacy.advance();
+    assert.deepEqual(delays, [5]);
+    legacy.report('run', 'legacy');
+    assert.equal(records.some(row => row.event === 'cadence'), false);
+    const fallback = new f.WorkerPerfBatch('fallback', true, true, assert.fail, true, 30);
+    fallback.sendNext = () => {};
+    fallback.postedUptime = 100;
+    fallback.advance();
+    fallback.advance();
+    uptime = 150;
+    fallback.advance();
+    assert.deepEqual(delays, [5, 21, 22, 0]);
+    for (const ms of [33, 1000 / 30, 34]) fallback.add('inputToLayoutMs', ms);
+    for (const ms of [17, 34]) fallback.add('inputToLayoutLessVmPhasesMs', ms);
+    for (const ms of [33, 47]) fallback.add('layoutIntervalMs', ms);
+    fallback.report('run', 'fallback');
+    assert.deepEqual(records.at(-1), { runId: 'run', event: 'cadence', batch: 'fallback', targetHz: 30,
+      budgetMs: 1000 / 30, matched: 3, layoutSamples: 3, layoutOverBudget: 1,
+      residualSamples: 2, residualOverBudget: 1, matchedLayoutHz: 25 });
   });
   await test('Registry failure preserves library rows instead of publishing zero counts', async () => {
     let unavailable = true;

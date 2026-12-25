@@ -9,7 +9,7 @@ const consumer = path.join(path.dirname(virtual), 'MessagesConsumer.ts').replace
 const source = fs.readFileSync(virtual.replace(/\.ts$/, '.ets'), 'utf8')
 const options = { strict: true, noEmit: true, skipLibCheck: true, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS, moduleResolution: ts.ModuleResolutionKind.NodeJs }
 const interfaces = {
-  ProgramRef: ['vbc2:string', 'stamp:string'],
+  ProgramRef: ['vbc2:string', 'stamp:string', 'programHash:string'],
   AcquireOptions: ['mayGoLive?:boolean', 'mode:RuntimeMode', 'persistKey:string', 'seedState:string'],
   ActorHandle: ['appId:string', 'vmGeneration:number', 'leaseId:string'],
   WorkerHello: ["type:'HELLO'", 'protocol:number'],
@@ -18,6 +18,17 @@ const interfaces = {
   WorkerMessageError: ["type:'WORKER_MESSAGE_ERROR'"],
   WorkerTestEcho: ["type:'TEST_ECHO'", 'id:number', 'payload:string'],
   WorkerTestStuck: ["type:'TEST_STUCK'"],
+  WorkerRuntimeFlags: ['vmJournal:boolean', "journalMode:'JOURNAL'"],
+  WorkerSpawn: ["type:'SPAWN'", 'appId:string', 'spawnId:string', 'vmGenerationHint:number', 'mode:RuntimeMode', 'program:ProgramRef', 'persistKey:string', 'seedState:string', 'flags:WorkerRuntimeFlags'],
+  WorkerInput: ["type:'INPUT'", 'appId:string', 'vmGeneration:number', 'leaseId:string', 'orderingSegment:number', 'inputSeq:number', 'kind:string', 'action:string', 'payload:InputPayload', 'persist:boolean', 'draws:DrawRequest[]', 'skipIfSame?:boolean'],
+  WorkerFrameAck: ["type:'FRAME_ACK'", 'appId:string', 'spawnId:string', 'vmGeneration:number', 'frameSeq:number'],
+  WorkerActorReady: ["type:'READY'", 'appId:string', 'spawnId:string', 'vmGeneration:number', 'firstFrameSeq:number'],
+  WorkerSpawnFailed: ["type:'SPAWN_FAILED'", 'appId:string', 'spawnId:string', 'kind:string', 'message:string'],
+  WorkerConsumed: ["type:'CONSUMED'", 'appId:string', 'input:number', 'critical:number', 'inputCompleted:number'],
+  WorkerActorError: ["type:'ERROR'", 'appId:string', 'spawnId:string', 'vmGeneration:number', 'afterFrameSeq:number', 'kind:string', 'message:string', 'inputSeq?:number', 'appliedSeq:number', 'stopEpoch:number', 'fatal:boolean'],
+  WorkerQuiesce: ["type:'QUIESCE'"],
+  WorkerDestroyMessage: ["type:'DESTROY'"],
+  WorkerStopped: ["type:'STOPPED'"],
   DrawRequest: ['nodeId:number', 'entry:string', 'surfaceRevision:number'],
   SurfaceFrameEvent: ['elapsed:number', 'actions:string[]', 'draws:DrawRequest[]', 'loopStartedAt?:number', 'resumeFrame?:boolean', 'worldOnly?:boolean', 'worldStopping?:boolean'],
   SceneEventPayload: ['kind:string', 'body:string', 'other:string', 'x:number', 'y:number', 'z:number', 'speed:number', 'bodies:string[]', 'values:number[]', 'dir?:number[]'],
@@ -78,7 +89,7 @@ function typecheck(text) {
 }
 const fixture = `
 import * as M from './Messages'
-const program: M.ProgramRef = { vbc2: 'encoded', stamp: 'sha256' }
+const program: M.ProgramRef = { vbc2: 'encoded', stamp: 'stamp', programHash: 'sha256:' + '0'.repeat(64) }
 const modes: M.RuntimeMode[] = ['PREVIEW', 'LIVE_EPHEMERAL', 'LIVE_PERSISTENT']
 const options: M.AcquireOptions = { mode: modes[0], persistKey: '', seedState: '' }
 const handle: M.ActorHandle = { appId: 'app', vmGeneration: 1, leaseId: 'opaque' }

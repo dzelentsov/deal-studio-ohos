@@ -205,7 +205,8 @@ function view(state: AppState): ui.View {
 }`
   try {
     const { vbc2 } = compileVeraSource(source)
-    return { vbc2, stamp: veraStateStamp(vbc2) }
+    return { vbc2, stamp: veraStateStamp(vbc2),
+      programHash: 'sha256:' + require('node:crypto').createHash('sha256').update(vbc2).digest('hex') }
   } catch (error) {
     if (error.diagnostics) error.message += '\n' + JSON.stringify(error.diagnostics)
     throw error

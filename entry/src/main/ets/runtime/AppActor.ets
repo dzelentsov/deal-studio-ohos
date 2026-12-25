@@ -1177,7 +1177,7 @@ export class AppActor implements HostActor {
   async initialize(program: ProgramRef, options: AcquireOptions, refresh: boolean = true,
       validate?: () => void): Promise<void> {
     let target: AcquireOptions = { mode: options.mode, persistKey: options.persistKey, seedState: options.seedState }
-    let source: ProgramRef = { vbc2: program.vbc2, stamp: program.stamp }
+    let source: ProgramRef = { vbc2: program.vbc2, stamp: program.stamp, programHash: program.programHash }
     let initialize = (owner: ProjectStateRecoveryOwner | null): Promise<void> => this.enqueue(async (): Promise<void> => {
       this.callback(() => this.hooks.recoveryOwner(owner))
       try {

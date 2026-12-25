@@ -803,6 +803,7 @@ function externalGraphChecks() {
     const cleanupFile = 'runtime/StateCleanupTaskPool.ets', managerFile = 'runtime/StateManager.ets'
     const readerFile = 'runtime/WidgetStateReader.ets'
     const directFile = 'runtime/worker/StateIoDirect.ets'
+    const workerServicesFile = 'runtime/worker/WorkerStateServices.ets'
     const formFile = 'vera/LiveFormService.ets', storeFile = 'vera/ProjectStore.ets'
     const protectedNodes = [
       ...declarations(ioFile, ['StateIo', 'runStateIoTask', 'runStateCleanupTask']),
@@ -1321,6 +1322,17 @@ function externalGraphChecks() {
       constructor(services: StateServices) { this.services = services }
       create(): StateStoragePort { return this.services.createStateStorage() }
     }`)
+    pinMember(workerServicesFile, 'WorkerStateServices', 'createStateStorage', `createStateStorage(): StateStoragePort {
+      throw new Error('WORKER_STATE_STORAGE_UNSUPPORTED')
+    }`)
+    pinMember(workerServicesFile, 'WorkerStateServices', 'trackStateActivation', `trackStateActivation<T>(_appId: string,
+        _operation: (owner: ProjectStateRecoveryOwner) => Promise<T>): Promise<T> {
+      throw new Error('WORKER_STATE_STORAGE_UNSUPPORTED')
+    }`)
+    pinMember(workerServicesFile, 'WorkerStateServices', 'withExclusiveStateRecovery', `withExclusiveStateRecovery<T>(_appId: string, _owner: ProjectStateRecoveryOwner,
+        _operation: (scope: ProjectStateRecoveryScope) => Promise<T>): Promise<T> {
+      throw new Error('WORKER_STATE_STORAGE_UNSUPPORTED')
+    }`)
     const allowedImports = {
       StateIo: [formFile, readerFile, directFile], runStateIoTask: [poolFile], runStateCleanupTask: [cleanupFile],
       StateIoTaskPool: [storeFile], StateCleanupTaskPool: [storeFile],
@@ -1734,7 +1746,11 @@ function externalGraphChecks() {
         }
         if (ts.isImportSpecifier(node)) {
           const kind = target(node.name)
-          if (kind) fail(allowedImports[kind]?.includes(file), 'unreviewed protected import ' + file + ':' + kind)
+          if (kind) {
+            const workerTypeImport = file === workerServicesFile && kind === 'StateStoragePort' &&
+              canonical(print(node.parent.parent.parent)) === canonical("import type { StateStoragePort } from '../shared/StatePort'")
+            fail(allowedImports[kind]?.includes(file) || workerTypeImport, 'unreviewed protected import ' + file + ':' + kind)
+          }
         }
         if (ts.isExportDeclaration(node) && node.exportClause && ts.isNamedExports(node.exportClause)) {
           fail(node.exportClause.elements.every(e => !target(e.propertyName || e.name)), 'protected named export ' + file)
@@ -2006,6 +2022,8 @@ function externalGraphChecks() {
     ['runtime/shared/HostActor.ets', "import type { RuntimeValue } from '../../vera/VeraInterpreter'"],
     ['runtime/HostWidgetEvents.ets', "import { VeraStringValue } from '../vera/VeraInterpreter'"],
     ['runtime/InProcessHost.ets', "import { RuntimeValue, VeraNumberValue, VeraStringValue, VeraBooleanValue } from '../vera/VeraInterpreter'"],
+    ['runtime/worker/WorkerRuntime.ets', "import type { RuntimeValue } from '../../vera/VeraInterpreter'"],
+    ['runtime/worker/WorkerRuntime.ets', "import { VeraBooleanValue, VeraNumberValue, VeraStringValue } from '../../vera/VeraInterpreter'"],
     ['runtime/shared/StatePort.ets', "import type { RuntimeValue } from '../../vera/VeraInterpreter'"],
     ['runtime/StateFormat.ets', "import { RuntimeValue, encodeRuntimeValue, decodeRuntimeValue } from '../vera/VeraInterpreter'"],
     ['runtime/StateManager.ets', "import type { RuntimeValue } from '../vera/VeraInterpreter'"],
@@ -2183,6 +2201,20 @@ runtime/InProcessHost.ets
 ["actor.dispatch(entry.input!.action, this.payload(entry.input!.payload), entry.input!.persist, entry.input!.kind, entry.input!.skipIfSame || false)",[["case","'INPUT'"]]]
 ["actor.dispatch(effect.handler, new VeraStringValue(entry.text), true, 'EFFECT_RESULT')",[["case","'EFFECT_RESULT'"]]]
 ["attempt<void>(() => chain(actor.move(entry.input!.action, this.payload(entry.input!.payload)), () => {\n    if (entry.inputSeq !== undefined) {\n        record.appliedSeq = Math.max(record.appliedSeq, entry.inputSeq!);\n    }\n    if (this.disposed || entry.input!.draws.length === 0) {\n        return;\n    }\n    return this.publication.surfaceRender(record, entry.input!.draws, actor.viewDue(this.now()), this.now() - started);\n}), (error: Error): void => {\n    actor.clearEffects();\n    this.report(record, 'move', error.message);\n})",[["case","'MOVE'"]]]
+runtime/worker/WorkerRuntime.ets
+@WorkerActorSession.runTurn
+["value = this.payload(input.payload)",[]]
+["await this.actor.move(input.action, value)",[["if","input.kind === 'SURFACE_MOVE'","then"]]]
+["await this.actor.dispatch(input.action, value, input.persist, input.kind, input.skipIfSame === true)",[["if","input.kind === 'SURFACE_MOVE'","else"]]]
+@WorkerActorSession.payload
+["signature","private payload ( payload: InputPayload ) RuntimeValue"]
+["new VeraNumberValue(payload.num)",[["case","'NUMBER'"]]]
+["new VeraStringValue(payload.str)",[["case","'STRING'"]]]
+["new VeraBooleanValue(payload.bool)",[["case","'BOOLEAN'"]]]
+["pointerValue(payload.phase, payload.id, payload.x, payload.y)",[["case","'POINTER'"]]]
+["new VeraNumberValue(0)",[["if","scene === undefined","then"],["case","'SCENE'"]]]
+["sceneEventValue(scene.kind, scene.body, scene.other, scene.x, scene.y, scene.z, scene.speed, scene.bodies, scene.values, scene.dir === undefined ? [0, 0, 0] : scene.dir)",[["case","'SCENE'"]]]
+["new VeraNumberValue(0)",[]]
 runtime/shared/StatePort.ets
 @StateRollbackGuard
 ["signature","beginTurn ( tx: StateTransaction root: RuntimeValue ) StateRollbackScope"]
@@ -3580,6 +3612,25 @@ runtime/StateManager.ets
 ["StateManager.checkOnResume","this.active !== null",[["if","this.active !== null","condition"]]]
 ["StateManager.preparePromotion","this.mode === 'LIVE_PERSISTENT' || this.active !== null || this.pending !== 0",[["if","this.mode === 'LIVE_PERSISTENT' || this.active !== null || this.pending !== 0","condition"]]]
 ["StateManager.close","this.active !== null",[["if","this.active !== null","condition"]]]
+runtime/worker/WorkerRuntime.ets
+["WorkerActorSession.start","this.actor = new AppActor(ports, hooks, this, new WorkerStateServices(this.flags), this.env)",[]]
+["WorkerActorSession.start","this.actor.initialize(this.program, this.options, false).then((): void => {\n    if (this.disposed) {\n        return;\n    }\n    if (this.firstFrameSeq === 0) {\n        this.failSpawn('host', this.startupFrameError || 'HOST_FRAME_UNAVAILABLE');\n        return;\n    }\n    this.ready = true;\n    let ready: WorkerActorReady = { type: 'READY', appId: this.appId, spawnId: this.spawnId,\n        vmGeneration: this.vmGeneration, firstFrameSeq: this.firstFrameSeq };\n    this.port.postMessage(ready);\n    this.scheduleDrain();\n}, (error: Error): void => {\n    if (this.disposed) {\n        return;\n    }\n    this.failSpawn(error instanceof AppActorTurnError ? error.kind : 'init', error.message);\n})",[]]
+["WorkerActorSession.quiesce","this.actor?.tickers.stop()",[]]
+["WorkerActorSession.destroy","actor = this.actor",[]]
+["WorkerActorSession.destroy","this.actor = null",[]]
+["WorkerActorSession.destroy","actor !== null",[["if","actor !== null","condition"]]]
+["WorkerActorSession.destroy","actor.dispose().catch((): void => { })",[["if","actor !== null","then"]]]
+["WorkerActorSession.runTurn","this.actor === null || this.disposed",[["if","this.actor === null || this.disposed","condition"]]]
+["WorkerActorSession.runTurn","await this.actor.move(input.action, value)",[["if","input.kind === 'SURFACE_MOVE'","then"]]]
+["WorkerActorSession.runTurn","await this.actor.dispatch(input.action, value, input.persist, input.kind, input.skipIfSame === true)",[["if","input.kind === 'SURFACE_MOVE'","else"]]]
+["WorkerActorSession.finishQuiesce","actor = this.actor",[]]
+["WorkerActorSession.finishQuiesce","actor === null",[["if","actor === null","condition"]]]
+["WorkerActorSession.finishQuiesce","actor.quiesce().then((): void => {\n    this.port.postMessage(stopped);\n}, (error: Error): void => {\n    this.report('state', error.message, false);\n    this.port.postMessage(stopped);\n})",[]]
+["WorkerActorSession.requestFrame","actor = this.actor",[]]
+["WorkerActorSession.requestFrame","this.disposed || actor === null",[["if","this.disposed || actor === null","condition"]]]
+["WorkerActorSession.requestFrame","target: AppActor = actor",[]]
+["WorkerActorSession.requestFrame","alive = (): boolean => !this.disposed && this.actor === target",[]]
+["WorkerActorSession.requestFrame","chain(builder.draws(target, this.currentDraws), (gfx): void | Promise<void> => {\n    let viewAt = measured ? Date.now() : 0;\n    return chain(builder.view(target), (root): void | Promise<void> => chain(builder.content(target, root, gfx), (content): void => {\n        if (!alive()) {\n            return;\n        }\n        let generation = version === undefined ? this.vmGeneration : version.vmGeneration;\n        let mode = version === undefined ? this.mode : version.mode;\n        let revision = version === undefined ? 0 : version.stateRevision;\n        if (generation !== this.vmGeneration) {\n            return;\n        }\n        let timing: number[] = measured ? [drawAt - this.turnStartedAt, viewAt - drawAt,\n            Date.now() - viewAt, this.turnStartedAt] : [];\n        let frame: UiFrame = { appId: this.appId, vmGeneration: generation, frameSeq: 0,\n            appliedSeq: this.appliedSeq, reveal, view: content.view, gfx: content.gfx, timing,\n            runtimeMode: mode, stateRevision: revision,\n            scenes: content.view === null ? undefined : content.scenes };\n        this.publishFrame(frame);\n    }));\n})",[]]
 vera/ProjectStore.ets
 ["ProjectStore.acceptInitialState","manager = new StateManager(options)",[]]
 ["ProjectStore.acceptInitialState","loaded = await manager.load()",[["try","body"]]]

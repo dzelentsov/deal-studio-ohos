@@ -1,5 +1,42 @@
 # Changelog
 
+## Worker Thread backend: Stage 2 — 30 Hz graphics fallback probe
+
+- Native probe 6 (`--ps veraWorkerProbe 6`) pairs in-process and loaded Worker graphics at a 30 Hz target, with the same Canvas and ArkUI layout fixture as probe 4, VM journal on, and one input outstanding. Three paired runs (`1798193919613-1`, `1798193931726-2`, `1798193944125-3`) completed with 120 matches per arm per run.
+- Worker input-to-layout was **32–48/50–51 ms** p50/p95, missing **217/360** of the 33.33 ms deadlines at **22.1–25.5 matched layouts/s**. The in-process control was **16–23/32–33 ms**, missing **10/360** at **29.2–29.6 matched layouts/s**. Worker input intervals were **35–49/51–52 ms** and layout intervals were **35–49/52–53 ms** p50/p95 (ranges across runs).
+- The Worker layout residual after subtracting VM phases was **18–29/34–35 ms** p50/p95 and missed **41/360** deadlines. Keep the shared Sendable transport and leave Worker graphics opt-in for testing only; the fallback did not meet the 30 Hz target. This serial layout probe does not measure compositor frame rate, persistent commits, or the full S2-M2/S2-M4 gates. Production routing is unchanged.
+
+## Worker Thread backend: Stage 2 — P1 native retest
+
+- Native probe 4 (run `1798192390526-1`, VM journal on, 120 matched inputs per arm, one input outstanding): loaded Worker graphics input-to-ArkUI-layout was **35/51 ms** p50/p95 vs. **28/50 ms** before the P1 fixes. The layout residual after subtracting VM phases was **22/34 ms** vs. **18/31 ms**; input-to-Worker-turn remained **1 ms p95**. Keep the existing transport and leave 60 Hz Worker graphics disabled.
+- Native probe 2 passed again: **225 ordered inputs**, `BACKPRESSURE` and writable retry, release after drain, and clean Worker exit. This probe does not exercise pointer-move coalescing.
+- Native pointer-burst probe 5 (`--ps veraWorkerProbe 5`): four completed runs posted **224 same-key `SURFACE_MOVE` inputs** each. The Worker executed **1–19 moves** and merged **205–223**; the final coordinates reached the decoded-frame subscriber **2–39 ms** after the last move was posted. Measured from burst start, writable notification took **3–18 ms**, move completion **13–29 ms**, and release **14–41 ms**. Every run retried the ordered pointer-up at `inputSeq: 1`, returned all **225 credits**, completed all admissions, and exited cleanly. This synthetic burst measures subscriber delivery, not layout, compositor timing, or sustained frame rate.
+
+## Worker Thread backend: Stage 2 — Step 5 frame pipeline
+
+- Added a presence-mask/string-table tree codec and length-framed graphics in a fresh shared Sendable `FrameEnvelope`. One matching `FRAME_ACK` releases the in-flight credit; a single pending frame merges the latest view/draws and ORs `reveal`. Frame-dependent controls wait in a bounded FIFO gate rather than assuming order across channels. The 256 KiB UTF-8 `payload + gfx` limit rejects oversize frames without consuming a frame sequence.
+- S2-AC-06 evidence: Worker host harness 18/18 covers checked-in golden tree round trips, typed values, stale ACKs/frames, one credit, merges and the gate; two in-process publication/replacement checks passed. Native probe 2 also exercised latest-wins, oversize reporting and the ordering gate. Oversize with live Worker tickers is not yet demonstrated.
+- `node tools/vera-harness/worker-host-check.js --measure-gfx-corpus`: 95 frames (23 idle, 72 active), 101 draw sections, 15 fixtures with an initial surface, zero measurement failures. Fresh VMs sampled after init, center taps and selected frame-handler ticks. Max was **27,094 B** (3,494 B view + 23,600 B graphics; 10.34% of cap) at `surface-roulette.vera#view/frame-80`; widget max **2,422 B**. These are sampled codec sizes, not worst-case bounds or Form transport measurements; project exports, projections without an initial surface or entry, and two compile failures were excluded.
+- First S2-M1 numbers (native probe 4, run `1798177742445-1`, VM journal on): Worker constructor-to-ready **68 ms** on the first slot and **34 ms** on a fresh slot after exit. Plain actor acquire-to-first-subscriber **39/4/7 ms** on first/loaded/fresh-after-exit slots, vs. **6 ms** in-process. Acquire-to-first-layout **138/16 ms** on first/loaded slots vs. **27 ms** in-process. Module cache and GeneratePage generation-in-flight were not measured; no `prewarm()` decision yet.
+- S0-6 / first S2-M2 layout comparison (same run, p50/p95 ms, 120 matched inputs per arm). The serial probe targets 60 Hz with one outstanding input, waits for matched ArkUI spacer geometry after application, and requires Canvas paint for graphics. The in-process graphics arm pairs view and separate `requestDraw` publications; its subscriber timestamp is for the view. This is not a compositor or sustained frame-rate measurement.
+
+  | Arm | Input interval | Input → subscriber | Input → layout | Layout latency less VM phases |
+  | --- | ---: | ---: | ---: | ---: |
+  | First Worker, plain | 17/24 | 4/8 | 13/22 | 10/18 |
+  | Loaded Worker, plain | 18/26 | 5/8 | 13/25 | 10/20 |
+  | In-process, plain | 17/19 | 5/6 | 12/16 | — |
+  | In-process, graphics | 18/22 | 2/5 | 14/21 | — |
+  | Loaded Worker, graphics | 29/51 | 12/25 | 28/50 | 18/31 |
+
+- **Transport/cadence decision (S0-3/S0-6):** keep shared Sendable and the cross-channel gate; do not switch to plain `postMessage` strings or binary on this evidence. Worker input-to-turn, encode and send-to-arrival were each ≤1 ms p95; graphics draw was **6/14 ms**, arrival-to-decoded-subscriber **1/3 ms**, subscriber-to-layout **14/28 ms**, and wire strings **2,238/2,242 B** (all p50/p95). The measured Worker non-VM residual misses the 16.67 ms p95 budget; decode and reconciliation are proxied by subscriber and layout timestamps, and persistent commit cost was not measured. Do not claim or enable 60 Hz Worker graphics on this result. The 30 Hz fallback was deferred at this point; see the probe 6 retest above. Production routing is unchanged.
+
+## Worker Thread backend: Stage 2 — Step 4 ephemeral actor
+
+- Added `WorkerHost` and Worker-side ephemeral `AppActor` lifecycle: `SPAWN`/`READY`, synchronous input admission with `inputSeq`, the 224-entry UI-origin non-critical input credit partition, `BACKPRESSURE`, `CONSUMED`/writable retry, and release with 5 s idle grace and `QUIESCE`/`STOPPED`/`DESTROY`.
+- Step 4 closes only the UI-origin non-critical partition of S2-AC-04. The 16 UI-origin critical credits (`REFRESH`/`EFFECT_RESULT`) and 16 Worker-origin ticker slots remain deferred to Step 6. Full S2-AC-04 acceptance is therefore still open.
+- Native probe 2 exercised one ephemeral actor with 225 ordered inputs, backpressure and writable retry, draining before release, and clean `onexit` after the `DESTROY` post (no separate `DESTROY` acknowledgement). The Worker dependency guard excludes ArkUI and `ProjectStore`. This is ephemeral-path evidence, not full lifecycle parity.
+- `STATE_SNAPSHOT` delivery is intentionally deferred to Step 6. `WorkerRuntime` currently provides a no-op `emitStateSnapshot` implementation. Consequently, `LIVE_EPHEMERAL` snapshots are not yet delivered to the registered subscriber on the Worker path. This remains an open implementation item, not an accepted behavioral difference.
+
 ## Worker Thread backend: Stage 2 — Steps 1–2 closure
 
 - `AppActor` now talks to its turn runner only through `ActorPorts` and `ActorHooks` (spec §4.2), replacing `AppActorCallbacks`; `HostActorFactory` takes `(ports, hooks, traceOwner)`. Members are function-typed so ArkTS object literals can implement them.

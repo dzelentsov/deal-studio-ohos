@@ -56,7 +56,7 @@ function loadSource(file) {
     if (name.startsWith('.')) return loadSource(path.resolve(path.dirname(file), name + '.ets'))
     throw Error('Unsupported host dependency: ' + name)
   }
-  new Function('require', 'module', 'exports', compiled.outputText)(localRequire, mod, mod.exports)
+  new Function('require', 'module', 'exports', 'Sendable', compiled.outputText)(localRequire, mod, mod.exports, target => target)
   return mod.exports
 }
 function loadVera(name) { return loadSource(path.join(sourceRoot, 'vera', name + '.ets')) }

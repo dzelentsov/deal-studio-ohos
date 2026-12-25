@@ -316,10 +316,12 @@ function worldFail(state: AppState, e: scene.Event): AppState {
 }
 `
 }
+function programRef(vbc2, stamp = veraStateStamp(vbc2)) {
+  return { vbc2, stamp, programHash: 'sha256:' + crypto.createHash('sha256').update(vbc2).digest('hex') }
+}
 function compile(source) {
   try {
-    const { vbc2 } = compileVeraSource(source)
-    return { vbc2, stamp: veraStateStamp(vbc2) }
+    return programRef(compileVeraSource(source).vbc2)
   } catch (error) {
     if (error.diagnostics) error.message += '\n' + JSON.stringify(error.diagnostics)
     throw error
@@ -679,7 +681,7 @@ test('persistent saved state precedes seed; mismatched stamps carry valid seeds 
 for (const name of ['initTrap', 'initEffect', 'empty', 'bad']) {
   test(name + ' initialization obeys live effect admission and rejects invalid execution without publication', async () => {
     const h = host(), p = probe()
-    const program = programs[name] || { vbc2: name === 'empty' ? '' : 'not-bytecode', stamp: name }
+    const program = programs[name] || programRef(name === 'empty' ? '' : 'not-bytecode', name)
     if (name === 'initEffect') {
       const a = await acquire(h, p, program, persistent())
       assert.equal((await snapshot(h, a)).n, 1)

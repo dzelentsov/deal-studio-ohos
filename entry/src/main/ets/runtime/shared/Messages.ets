@@ -5,6 +5,7 @@ import type { HostPolicy } from '../HostPolicy'
 export interface ProgramRef {
   vbc2: string
   stamp: string
+  programHash: string
 }
 
 export type RuntimeMode = 'PREVIEW' | 'LIVE_EPHEMERAL' | 'LIVE_PERSISTENT'
@@ -206,3 +207,96 @@ export interface RejectedAdmission {
 }
 
 export type AdmissionResult = AcceptedAdmission | CoalescedAdmission | BackpressureAdmission | RejectedAdmission
+
+/** Runtime flags carried by SPAWN (§6.2); the Worker has no project store to read them from. */
+export interface WorkerRuntimeFlags {
+  vmJournal: boolean
+  journalMode: 'JOURNAL'
+}
+
+export interface WorkerSpawn {
+  type: 'SPAWN'
+  appId: string
+  spawnId: string
+  vmGenerationHint: number
+  mode: RuntimeMode
+  program: ProgramRef
+  persistKey: string
+  seedState: string
+  flags: WorkerRuntimeFlags
+}
+
+export interface WorkerInput {
+  type: 'INPUT'
+  appId: string
+  vmGeneration: number
+  leaseId: string
+  orderingSegment: number
+  /** Set for ordered kinds; 0 for SURFACE_MOVE. */
+  inputSeq: number
+  kind: string
+  action: string
+  payload: InputPayload
+  persist: boolean
+  draws: DrawRequest[]
+  skipIfSame?: boolean
+}
+
+export interface WorkerFrameAck {
+  type: 'FRAME_ACK'
+  appId: string
+  spawnId: string
+  vmGeneration: number
+  frameSeq: number
+}
+
+export interface WorkerActorReady {
+  type: 'READY'
+  appId: string
+  spawnId: string
+  vmGeneration: number
+  firstFrameSeq: number
+}
+
+export interface WorkerSpawnFailed {
+  type: 'SPAWN_FAILED'
+  appId: string
+  spawnId: string
+  kind: string
+  message: string
+}
+
+/** Cumulative per actor, sent at most once after a drain pass in which a count changed (§6.3). */
+export interface WorkerConsumed {
+  type: 'CONSUMED'
+  appId: string
+  input: number
+  critical: number
+  inputCompleted: number
+}
+
+export interface WorkerActorError {
+  type: 'ERROR'
+  appId: string
+  spawnId: string
+  vmGeneration: number
+  afterFrameSeq: number
+  kind: string
+  message: string
+  inputSeq?: number
+  appliedSeq: number
+  stopEpoch: number
+  fatal: boolean
+}
+
+export interface WorkerQuiesce {
+  type: 'QUIESCE'
+}
+
+export interface WorkerDestroyMessage {
+  type: 'DESTROY'
+}
+
+export interface WorkerStopped {
+  type: 'STOPPED'
+}

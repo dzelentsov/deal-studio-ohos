@@ -853,7 +853,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
   }
 
   private copyProgram(program: ProgramRef): ProgramRef {
-    return { vbc2: program.vbc2, stamp: program.stamp }
+    return { vbc2: program.vbc2, stamp: program.stamp, programHash: program.programHash }
   }
 
   private copyOptions(options: AcquireOptions): AcquireOptions {

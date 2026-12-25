@@ -167,7 +167,8 @@ function view(state: AppState): ui.View {
 function compile(source) {
   try {
     const { vbc2 } = compileVeraSource(source)
-    return { vbc2, stamp: veraStateStamp(vbc2) }
+    return { vbc2, stamp: veraStateStamp(vbc2),
+      programHash: 'sha256:' + require('node:crypto').createHash('sha256').update(vbc2).digest('hex') }
   } catch (error) {
     if (error.diagnostics) error.message += '\n' + JSON.stringify(error.diagnostics)
     throw error
@@ -1649,6 +1650,7 @@ const hostGuardCoverage = {
 const hostBaseline = {
   'entry/src/main/ets/components/VeraLiveTree.ets:<module>': ["import { VeraUiNode } from '../vera/VeraUi';"],
   'entry/src/main/ets/components/VeraPreview.ets:<module>': ["import { VeraUiNode, formatVeraNumber, formatVeraClock, formatVeraDate, unitAfter, keepUnits } from '../vera/VeraUi';"],
+  'entry/src/main/ets/entryability/EntryAbility.ets:<module>': ["import type { VeraUiNode } from '../vera/VeraUi';"],
   'entry/src/main/ets/runtime/AppActor.ets:<module>': [
     "import { UiHostEnvironment, HostEffect, VeraUiNode, decodeVeraUi } from '../vera/VeraUi';",
     'export interface AppActorTurnVersion extends ActorVersion { }',
@@ -1804,6 +1806,8 @@ const hostBaseline = {
   'entry/src/main/ets/vera/VeraUi.ets:UiHostSafetyScope.rollback': ["this.settle('rollback');"],
   'entry/src/main/ets/vera/VeraUi.ets:UiHostSafetyScope.discard': ["this.settle('discard');"],
   'entry/src/main/ets/runtime/shared/FrameBuilder.ets:<module>': ["import type { VeraUiNode } from '../../vera/VeraUi';"],
+  'entry/src/main/ets/runtime/worker/WorkerRuntime.ets:<module>': ["import type { HostEffect } from '../../vera/VeraUi';"],
+  'entry/src/main/ets/runtime/worker/WorkerRuntime.ets:WorkerActorSession.start': ['emitEffects: (_effects: HostEffect[], _version?: ActorVersion): void => { }'],
   'entry/src/main/ets/vera/VeraInterpreter.ets:VirtualMachine.beginTurn': ['hostScope = this.host.beginSafetyTurn(() => this.reserveHost(token));'],
   'entry/src/main/ets/vera/VeraInterpreter.ets:VirtualMachine.executeSafety': ['this.host.setSafetyPure(true);', 'this.host.setSafetyPure(false);'],
   'entry/src/main/ets/vera/VeraUi.ets:UiHostEnvironment': [
