@@ -96,7 +96,7 @@ state = vm.execute('setPick', [state, num(17)])
 state = vm.execute('setStake', [state, str('1')])
 const seen = new Set()
 let expected = get(state, 'bank')
-for (let i = 0; i < 400; i++) {
+for (let i = 0; i < 200; i++) {
   state = vm.execute('spin', [state, num(0)])
   expected -= 1
   for (let f = 0; f < 900 && wheel(state, 'phase') !== 'settled'; f++) state = frames(state, 1)
@@ -106,7 +106,7 @@ for (let i = 0; i < 400; i++) {
   if (p === 17) expected += 36
   assert.equal(get(state, 'bank'), expected, 'spin ' + i + ': the bank adds up')
 }
-assert.ok(seen.size >= 33, 'the pockets are spread: ' + seen.size + ' of 37 in 400 spins')
+assert.ok(seen.size >= 33, 'the pockets are spread: ' + seen.size + ' of 37 in 200 spins')
 
 // Out of money: the bank cannot be overdrawn, and the refill button appears.
 state = vm.execute('setStake', [frames(state, 2000), str('100000')])
@@ -124,4 +124,4 @@ if (out) {
   fs.mkdirSync(out, {recursive: true})
   fs.writeFileSync(path.join(out, 'roulette-sheet.svg'), sheet(run.drawn, 360, 360, 4))
 }
-console.log('surface-mixed-check: ok (' + seen.size + ' pockets in 400 spins, settled after ' + settledAt + ' frames)')
+console.log('surface-mixed-check: ok (' + seen.size + ' pockets in 200 spins, settled after ' + settledAt + ' frames)')

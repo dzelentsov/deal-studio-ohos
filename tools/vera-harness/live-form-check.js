@@ -1416,7 +1416,8 @@ async function updaterChecks(version, saved) {
     f.latest = eligible
     const target = await resolve()
     const appId = 'target/' + eligible.id
-    assert.deepEqual(target.program, {vbc2: eligible.vbc2, stamp: loadVera('VeraStateStamp').veraStateStamp(eligible.vbc2)})
+    assert.deepEqual(target.program, {vbc2: eligible.vbc2, stamp: loadVera('VeraStateStamp').veraStateStamp(eligible.vbc2),
+      programHash: 'sha256:' + require('node:crypto').createHash('sha256').update(eligible.vbc2).digest('hex')})
     assert.deepEqual(target.options, {mode: 'LIVE_PERSISTENT', persistKey: appId, seedState: ''})
     assert.equal(target.appId, appId)
     assert.equal(target.current(), true)
@@ -2691,7 +2692,7 @@ const source = fs.readFileSync(path.join(__dirname,'examples/widget-counter.vera
   const callContext = {...context, applicationInfo: {...context.applicationInfo, uid: 20010002, accessTokenId: 457}}
   const callDependencies = {
     '@kit.IPCKit': {rpc: {}},
-    '@kit.ArkTS': {process: {ProcessManager: class {
+    '@kit.ArkTS': {util: worker.util, process: {ProcessManager: class {
       getUidForName(name) { assert.equal(name, 'foundation'); return brokerUid }
     }}},
     '@kit.AbilityKit': {abilityAccessCtrl: {GrantStatus: {PERMISSION_GRANTED: 0}, createAtManager: () => ({

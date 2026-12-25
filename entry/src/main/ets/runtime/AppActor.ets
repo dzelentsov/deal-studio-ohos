@@ -77,7 +77,7 @@ export interface AppActorTurnCallbacks {
   snapshot: (snapshot: AppActorTurnSnapshot) => void
   effects: (delivery: AppActorTurnEffects) => void
   render: (version: AppActorTurnVersion, pure: (call: AppActorTurnCall) => RuntimeValue) => void | Promise<void>
-  error: (error: AppActorTurnError) => void
+  error: (error: AppActorTurnError, rejectsTurn?: boolean) => void
   durable?: () => void
   saved?: (version: AppActorTurnVersion) => void
   resumed?: (changed: boolean) => void
@@ -236,12 +236,12 @@ export class AppActorTurnCoordinator {
     }
   }
 
-  private issue(error: Error, kind: string, acceptance: StateAcceptanceResult | null = null): AppActorTurnError {
-    let issue = error instanceof AppActorTurnError ? error : new AppActorTurnError(error.message, kind, acceptance)
+  private issue(error: Error, kind: string, rejectsTurn: boolean = false): AppActorTurnError {
+    let issue = error instanceof AppActorTurnError ? error : new AppActorTurnError(error.message, kind)
     let status = this.state.status()
     if (!this.fenced && status.mode === this.mode && status.vmGeneration === this.generation) {
       this.publications++
-      try { this.callbacks.error(issue) } catch (_error) {}
+      try { this.callbacks.error(issue, rejectsTurn) } catch (_error) {}
       finally { this.publications-- }
     }
     return issue
@@ -386,9 +386,10 @@ export class AppActorTurnCoordinator {
       if (!this.owns(owner)) { throw new AppActorTurnError('STATE_UNAVAILABLE', 'state') }
       if (hooks?.quiet || !validated) { throw error as Error }
       if (hooks?.errorKind !== undefined && error instanceof AppActorTurnError && error.kind !== hooks.errorKind) {
-        throw this.issue(new AppActorTurnError(error.code, hooks.errorKind, error.acceptance) as Error, hooks.errorKind)
+        throw this.issue(new AppActorTurnError(error.code, hooks.errorKind, error.acceptance) as Error, hooks.errorKind, true)
       }
-      throw this.issue(error as Error, hooks?.errorKind ?? (source === 'INIT' ? 'init' : source === 'CARRY' ? 'carry' : 'handler'))
+      throw this.issue(error as Error,
+        hooks?.errorKind ?? (source === 'INIT' ? 'init' : source === 'CARRY' ? 'carry' : 'handler'), true)
     } finally {
       this.host.effectsAllowed = false
       this.observeFault()
@@ -1070,6 +1071,8 @@ export class AppActor implements HostActor {
       this.coordinator!.phase() !== 'FAULTED'
   }
 
+  faulted(): boolean { return this.coordinator?.phase() === 'FAULTED' }
+
   committedState(): StateSnapshot | null {
     if (this.disposed || this.cancelled || !this.active || this.pendingInitializations !== 0 ||
         this.mode !== 'LIVE_PERSISTENT' || this.manager === null || this.coordinator === null ||
@@ -1177,7 +1180,7 @@ export class AppActor implements HostActor {
   async initialize(program: ProgramRef, options: AcquireOptions, refresh: boolean = true,
       validate?: () => void): Promise<void> {
     let target: AcquireOptions = { mode: options.mode, persistKey: options.persistKey, seedState: options.seedState }
-    let source: ProgramRef = { vbc2: program.vbc2, stamp: program.stamp }
+    let source: ProgramRef = { vbc2: program.vbc2, stamp: program.stamp, programHash: program.programHash }
     let initialize = (owner: ProjectStateRecoveryOwner | null): Promise<void> => this.enqueue(async (): Promise<void> => {
       this.callback(() => this.hooks.recoveryOwner(owner))
       try {
@@ -1303,10 +1306,12 @@ export class AppActor implements HostActor {
               StageTrace.emit(this.traceOwner, 'RESUME_STATE_RELOAD', { changed: changed })
             }
           },
-          error: (error): void => {
+          error: (error: AppActorTurnError, rejectsTurn?: boolean): void => {
             reportedFailure = error
             StageTrace.emit(this.traceOwner, 'ERROR', { kind: error.kind })
-            if (!this.cancelled && !this.disposed) { this.callback(() => this.ports.emitError(error.kind, error.code)) }
+            if (!this.cancelled && !this.disposed) {
+              this.callback(() => this.ports.emitError(error.kind, error.code, rejectsTurn))
+            }
           }
         }, this.safety)
         this.active = true

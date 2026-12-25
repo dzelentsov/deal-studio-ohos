@@ -2194,7 +2194,7 @@ const f=await fieldProbe(), {probe,first}=f
       const timer=scheduled.get('ticker:clock'), running=actor.tickers.running.get('clock'), old=running.ticker
       await advance(1000);assert.deepEqual(calls,[{action:'old',elapsed:1000,at:11000}])
       elapse(250);timer.callback()
-       assert(record.mailbox.some(entry=>entry.kind==='TICK_FIRING'&&entry.tickerFiring?.ticker===old&&entry.key==='clock'))
+       assert(record.mailbox.snapshot().some(entry=>entry.kind==='TICK_FIRING'&&entry.tickerFiring?.ticker===old&&entry.key==='clock'))
       actor.tickers.reconcile(ticker('clock',1000,'replacement'))
       await settleTicker();assert.equal(calls.length,1,'queued firing for the old action is stale')
       assert.equal(old.isCurrent(),false)

@@ -209,10 +209,12 @@ function view(state: AppState): ui.View {
 }
 const refreshSuccess = `state.n = state.n + 10; state.refreshes = state.refreshes + 1; ${effect('refresh')}`
 const refreshTrap = `state.n = state.n + 100; state.refreshes = state.refreshes + 1; ${effect('refresh-fail')} ${trap}`
+function programRef(vbc2, stamp = veraStateStamp(vbc2)) {
+  return { vbc2, stamp, programHash: 'sha256:' + crypto.createHash('sha256').update(vbc2).digest('hex') }
+}
 function compile(source) {
   try {
-    const { vbc2 } = compileVeraSource(source)
-    return { vbc2, stamp: veraStateStamp(vbc2) }
+    return programRef(compileVeraSource(source).vbc2)
   } catch (error) {
     if (error.diagnostics) error.message += '\n' + JSON.stringify(error.diagnostics)
     throw error
@@ -398,10 +400,10 @@ test('uninitialized and empty program readiness; rejected init never publishes a
   assert.equal(await p.actor.snapshot(), '')
   assert.equal(p.actor.view(), null)
   assert.deepEqual(p.actor.draw('draw'), [])
-  await assert.rejects(p.actor.initialize({ vbc2: '', stamp: '' }, options()), /STATE_VALIDATION_FAILED/)
+  await assert.rejects(p.actor.initialize(programRef('', ''), options()), /STATE_VALIDATION_FAILED/)
   assert.equal(p.actor.ready(), false)
   assert.equal(p.snapshots.length + p.frames.length + p.effects.length, 0)
-  for (const program of [programs.initTrap, programs.initEffect, { vbc2: 'not bytecode', stamp: 'bad' }]) {
+  for (const program of [programs.initTrap, programs.initEffect, programRef('not bytecode', 'bad')]) {
     p.reset()
     if (program === programs.initEffect) {
       await p.actor.replaceProgram(program, options())

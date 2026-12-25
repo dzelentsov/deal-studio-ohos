@@ -17,23 +17,29 @@ const source = fs.readFileSync(path.join(__dirname, 'examples/legacy-stage-die.v
 const vbc2File = path.join(__dirname, 'examples/legacy-stage-die.vbc2')
 const OLD = 'cb5249f'
 
-// 1. the old bytecode: from the old compiler when git has it, else the checked-in file
+// 1. the old bytecode: the checked-in file by default; rebuilt from the old compiler only on request
+const rebuild = process.env.VERA_LEGACY_OLD_COMPILER === '1'
 let vbc2, origin, tmp
-try {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vera-old-'))
-  const tar = execFileSync('git', ['-C', repo, 'archive', OLD, 'entry/src/main/ets'], {maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore']})
-  execFileSync('tar', ['-x', '-C', tmp], {input: tar})
-  const oldRoot = path.join(tmp, 'entry/src/main/ets')
-  // a child process, so the old sources never share a require cache with the current ones
-  const script = 'const {loadSource}=require(' + JSON.stringify(path.join(__dirname, 'source-loader.js')) + ');' +
-    'const c=loadSource(' + JSON.stringify(path.join(oldRoot, 'vera/VeraCompiler.ets')) + ');' +
-    'const r=c.compileVeraSource(require("fs").readFileSync(0,"utf8"));process.stdout.write(r.vbc2!==undefined?r.vbc2:r)'
-  vbc2 = execFileSync(process.execPath, ['-e', script], {input: source, env: {...process.env, VERA_SOURCE_ROOT: oldRoot}, maxBuffer: 1 << 26}).toString()
-  origin = 'old compiler at ' + OLD
-  if (!fs.existsSync(vbc2File)) fs.writeFileSync(vbc2File, vbc2)
-} catch (e) {
-  if (!fs.existsSync(vbc2File)) throw e
-  vbc2 = fs.readFileSync(vbc2File, 'utf8'); origin = 'checked-in vbc2 (git/old compiler unavailable: ' + String(e.message).split('\n')[0] + ')'
+if (!rebuild && fs.existsSync(vbc2File)) {
+  vbc2 = fs.readFileSync(vbc2File, 'utf8')
+  origin = 'checked-in vbc2 (VERA_LEGACY_OLD_COMPILER=1 rebuilds from ' + OLD + ')'
+} else {
+  try {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vera-old-'))
+    const tar = execFileSync('git', ['-C', repo, 'archive', OLD, 'entry/src/main/ets'], {maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore']})
+    execFileSync('tar', ['-x', '-C', tmp], {input: tar})
+    const oldRoot = path.join(tmp, 'entry/src/main/ets')
+    // a child process, so the old sources never share a require cache with the current ones
+    const script = 'const {loadSource}=require(' + JSON.stringify(path.join(__dirname, 'source-loader.js')) + ');' +
+      'const c=loadSource(' + JSON.stringify(path.join(oldRoot, 'vera/VeraCompiler.ets')) + ');' +
+      'const r=c.compileVeraSource(require("fs").readFileSync(0,"utf8"));process.stdout.write(r.vbc2!==undefined?r.vbc2:r)'
+    vbc2 = execFileSync(process.execPath, ['-e', script], {input: source, env: {...process.env, VERA_SOURCE_ROOT: oldRoot}, maxBuffer: 1 << 26}).toString()
+    origin = 'old compiler at ' + OLD
+      if (!fs.existsSync(vbc2File)) fs.writeFileSync(vbc2File, vbc2)
+  } catch (e) {
+    if (!fs.existsSync(vbc2File)) throw e
+    vbc2 = fs.readFileSync(vbc2File, 'utf8'); origin = 'checked-in vbc2 (git/old compiler unavailable: ' + String(e.message).split('\n')[0] + ')'
+  }
 } finally {
   if (tmp) {
     try { fs.rmSync(tmp, {recursive: true, force: true}) } catch (_) {}

@@ -47,7 +47,7 @@ export interface ActorPorts {
   /** Only after the acceptance boundary of the turn (INV-6). */
   emitEffects: (effects: HostEffect[], version?: ActorVersion) => void
   /** The runner adds inputSeq from its current entry. */
-  emitError: (kind: string, message: string) => void
+  emitError: (kind: string, message: string, rejectsTurn?: boolean) => void
   emitStateSnapshot: (encoded: string, version?: ActorVersion) => void
   /** The state has become durable for the first time. */
   emitDurable: () => void

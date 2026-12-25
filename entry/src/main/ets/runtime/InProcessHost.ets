@@ -185,7 +185,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     this.registry.forEach((candidate: ActorRecord, identity: string): void => {
       if (candidate === record && matches(identity)) { targeted = true }
     })
-    for (let entry of record.mailbox.concat(record.current === null ? [] : [record.current!])) {
+    for (let entry of record.mailbox.snapshot().concat(record.current === null ? [] : [record.current!])) {
       if (matches(entry.handle.appId)) { targeted = true }
       if (entry.options !== null && entry.options.mode === 'LIVE_PERSISTENT' && matches(entry.options.persistKey)) {
         targeted = true
@@ -675,7 +675,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     let unique: Map<string, DrawRequest> = new Map<string, DrawRequest>()
     for (let draw of this.copyDraws(draws)) { unique.set(this.drawKey(draw), draw) }
     let index: Map<string, MailboxEntry> = new Map<string, MailboxEntry>()
-    for (let candidate of record.mailbox) {
+    for (let candidate of record.mailbox.snapshot()) {
       if (candidate.kind === 'DRAW' && candidate.lease === lease && candidate.segment === record.segment) {
         for (let prior of candidate.draws) { index.set(this.drawKey(prior), candidate) }
       }
@@ -853,7 +853,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
   }
 
   private copyProgram(program: ProgramRef): ProgramRef {
-    return { vbc2: program.vbc2, stamp: program.stamp }
+    return { vbc2: program.vbc2, stamp: program.stamp, programHash: program.programHash }
   }
 
   private copyOptions(options: AcquireOptions): AcquireOptions {
@@ -1567,7 +1567,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
             leaseId: entry.lease.handle.leaseId }
           entry.lease.handle = handle
           this.discard(record, (pending: MailboxEntry): boolean => pending.kind !== 'RELEASE', 'INVALID_HANDLE')
-          for (let pending of record.mailbox) {
+          for (let pending of record.mailbox.snapshot()) {
             if (pending.kind === 'RELEASE' && pending.lease === entry.lease) { pending.handle = handle }
           }
           record.effects.clear()
@@ -1752,13 +1752,13 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
     record.leases.forEach((lease: HostLease): void => {
       if (!record.transitioning && (lease.state === 'ACTIVE' || lease.state === 'CLOSING')) {
         lease.handle = { appId: record.appId, vmGeneration: record.vmGeneration, leaseId: lease.handle.leaseId }
-        for (let entry of record.mailbox) {
+        for (let entry of record.mailbox.snapshot()) {
           if (entry.lease === lease && entry.kind === 'RELEASE') { entry.handle = lease.handle }
         }
         renewed.push(lease)
       } else if (lease.state === 'PENDING') {
         lease.handle = { appId: record.appId, vmGeneration: record.vmGeneration, leaseId: lease.handle.leaseId }
-        for (let entry of record.mailbox) {
+        for (let entry of record.mailbox.snapshot()) {
           if (entry.lease === lease && (entry.kind === 'INITIALIZE' || entry.kind === 'ACQUIRE' ||
               lease.widget !== null)) {
             entry.handle = lease.handle
@@ -2003,12 +2003,7 @@ export class InProcessHost implements ExecutionHost, ProjectStateLifecyclePort {
 
   private discard(record: ActorRecord, predicate: (entry: MailboxEntry) => boolean,
       code: HostOperationError): void {
-    let discarded: MailboxEntry[] = []
-    let retained: MailboxEntry[] = []
-    for (let entry of record.mailbox) {
-      if (predicate(entry)) { discarded.push(entry) } else { retained.push(entry) }
-    }
-    record.mailbox = retained
+    let discarded = record.mailbox.extract(predicate)
     for (let entry of discarded) {
       this.freeSlot(record, entry)
       this.complete(entry)

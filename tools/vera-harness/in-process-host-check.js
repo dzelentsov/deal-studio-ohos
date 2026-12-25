@@ -316,10 +316,12 @@ function worldFail(state: AppState, e: scene.Event): AppState {
 }
 `
 }
+function programRef(vbc2, stamp = veraStateStamp(vbc2)) {
+  return { vbc2, stamp, programHash: 'sha256:' + crypto.createHash('sha256').update(vbc2).digest('hex') }
+}
 function compile(source) {
   try {
-    const { vbc2 } = compileVeraSource(source)
-    return { vbc2, stamp: veraStateStamp(vbc2) }
+    return programRef(compileVeraSource(source).vbc2)
   } catch (error) {
     if (error.diagnostics) error.message += '\n' + JSON.stringify(error.diagnostics)
     throw error
@@ -523,7 +525,7 @@ function hotTick(h, handle, tickerId, elapsed) {
   const lease = h.liveLease(handle)
   if (lease === null) return h.rejected(handle)
   const record = lease.record
-  const queued = record.mailbox.filter(entry => entry.kind === 'HOT_TICK' && entry.key === tickerId)
+  const queued = record.mailbox.snapshot().filter(entry => entry.kind === 'HOT_TICK' && entry.key === tickerId)
   const prior = queued.find(entry => entry.lease === lease && entry.segment === record.segment)
   const ticker = prior?.ticker ?? queued[0]?.ticker ?? { tickerId, action: 'add', interval: 16, isCurrent: () => true }
   const entry = new MailboxEntry('HOT_TICK', lease)
@@ -679,7 +681,7 @@ test('persistent saved state precedes seed; mismatched stamps carry valid seeds 
 for (const name of ['initTrap', 'initEffect', 'empty', 'bad']) {
   test(name + ' initialization obeys live effect admission and rejects invalid execution without publication', async () => {
     const h = host(), p = probe()
-    const program = programs[name] || { vbc2: name === 'empty' ? '' : 'not-bytecode', stamp: name }
+    const program = programs[name] || programRef(name === 'empty' ? '' : 'not-bytecode', name)
     if (name === 'initEffect') {
       const a = await acquire(h, p, program, persistent())
       assert.equal((await snapshot(h, a)).n, 1)
@@ -1442,7 +1444,7 @@ test('a committed UI resume fallback suppresses the queued APP refresh only for 
   await until(() => actors[0].calls.includes('resume'))
   try {
     request()
-    await until(() => actors[0].owner.mailbox.some(entry => entry.kind === 'APP_REFRESH'))
+    await until(() => actors[0].owner.mailbox.snapshot().some(entry => entry.kind === 'APP_REFRESH'))
   } finally { resume.resolve() }
   await finish(h.whenIdle())
   assert.equal((await snapshot(h, a)).refreshes, before + 1)
@@ -1552,9 +1554,9 @@ test('actor ticker edit gate blocks admission and queued delivery without consum
       h.notifyEdits(a, editsState(true, true))
       h.notifyEdits(b, editsState(false))
       blocked.callback()
-      assert.deepEqual(record.mailbox.map(entry => entry.key), ['clock'])
-      assert.equal(record.mailbox[0].lease, owner)
-      assert.equal(record.mailbox[0].tickerFiring?.ticker, running.ticker)
+      assert.deepEqual(record.mailbox.snapshot().map(entry => entry.key), ['clock'])
+      assert.equal(record.mailbox.peek().lease, owner)
+      assert.equal(record.mailbox.peek().tickerFiring?.ticker, running.ticker)
     })
     await finish(h.whenIdle())
   })
@@ -1707,7 +1709,7 @@ for (const kind of ['handler', 'frame', 'move', 'draw']) {
     let release, seq, queuedAfterTrap
     p.reset()
     p.errorHook = () => {
-      queuedAfterTrap = record.mailbox.map(entry => entry.kind)
+      queuedAfterTrap = record.mailbox.snapshot().map(entry => entry.kind)
       release = watch(h.release(a))
     }
     const deliveries = await captureTickerDeliveries(async () => {
@@ -4224,7 +4226,7 @@ test('real actor recovery waits for independent busy ephemeral work and discards
   await until(() => competitor.calls.includes('dispatch'))
   const promoting = watch(h.promote(b, 'LIVE_PERSISTENT', key))
   assert.equal(competitor.owner.current.kind, 'INPUT')
-  assert.equal(competitor.owner.mailbox[0].kind, 'PROMOTE')
+  assert.equal(competitor.owner.mailbox.peek().kind, 'PROMOTE')
   disk.set(stateFile(key), '{broken-main')
   disk.set(stateFile(key) + '.bak', '{broken-backup')
   const opening = watch(h.acquire('', programs.basic, persistent(key), p.subscriber))

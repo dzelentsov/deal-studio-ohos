@@ -29,7 +29,7 @@ export interface WorkerSlotCallbacks {
   onMessage?: (message: Object, slotId: number, workerEpoch: number) => void
   onFault?: (reason: string, slotId: number, workerEpoch: number) => void
   /** The slot entered TERMINATING (quarantine); onexit has not arrived. Placement retires it here. */
-  onTerminating?: (slotId: number, workerEpoch: number) => void
+  onTerminating?: (slotId: number, workerEpoch: number, reason?: string) => void
   onStuck?: (slotId: number, workerEpoch: number) => void
   onTerminated?: (code: number, slotId: number, workerEpoch: number) => void
 }
@@ -183,9 +183,11 @@ export class WorkerSlot {
     this.enterTerminating(this.workerEpochValue)
   }
 
-  /** Send a message to the current Worker; false when the slot is not READY or the Worker is gone. */
+  faultCurrent(reason: string): void { this.fault(this.workerEpochValue, reason) }
+
   post(message: Object): boolean {
-    return this.slotState === 'READY' && this.send(message)
+    return (this.slotState === 'READY' ||
+      (this.slotState === 'DRAINING' && messageType(message) === 'QUIESCE')) && this.send(message)
   }
 
   slot(): number { return this.slotIdValue }
@@ -228,7 +230,7 @@ export class WorkerSlot {
     if (type === 'HELLO') { this.acceptHello(epoch, message); return }
     if (type === 'READY_WORKER') { this.acceptReady(epoch, message); return }
     if (type === 'WORKER_MESSAGE_ERROR') { this.acceptMessageError(slotId, epoch); return }
-    if (this.slotState === 'READY') {
+    if (this.slotState === 'READY' || (this.slotState === 'DRAINING' && type === 'STOPPED')) {
       this.notify((): void => { this.callbacks.onMessage?.(message, slotId, epoch) })
     }
   }
@@ -292,23 +294,33 @@ export class WorkerSlot {
     this.slotState = 'FAULTED'
     this.logFault(reason, event)
     this.failStart(reason)
-    this.enterTerminating(epoch)
+    this.enterTerminating(epoch, reason)
     this.notify((): void => { this.callbacks.onFault?.(reason, this.slotIdValue, epoch) })
   }
 
   private logFault(reason: string, event?: ErrorEvent): void {
     try {
       let location = ''
-      if (event !== undefined && event !== null && Number.isSafeInteger(event.lineno) && event.lineno > 0) {
-        location = ' line=' + event.lineno
-        if (Number.isSafeInteger(event.colno) && event.colno > 0) { location += ' column=' + event.colno }
+      if (event !== undefined && event !== null) {
+        if (typeof event.filename === 'string') {
+          let path = event.filename.split(/[?#]/, 1)[0]
+          let basename = path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1)
+          if (basename.length > 0 && basename.length <= 160 && !/[^A-Za-z0-9._-]/.test(basename) &&
+              basename !== '.' && basename !== '..') {
+            location += ' file=' + basename
+          }
+        }
+        if (Number.isSafeInteger(event.lineno) && event.lineno > 0) {
+          location += ' line=' + event.lineno
+          if (Number.isSafeInteger(event.colno) && event.colno > 0) { location += ' column=' + event.colno }
+        }
       }
       console.error('VERA-WORKER ' + reason + ' slotId=' + this.slotIdValue +
         ' workerEpoch=' + this.workerEpochValue + location)
     } catch (_) { }
   }
 
-  private enterTerminating(epoch: number): void {
+  private enterTerminating(epoch: number, reason?: string): void {
     if (epoch !== this.workerEpochValue) { return }
     this.clearStartTimer()
     this.clearGracefulTimer()
@@ -317,7 +329,7 @@ export class WorkerSlot {
     this.armForceTimer(epoch)
     let target = this.worker
     this.worker = null
-    this.notify((): void => { this.callbacks.onTerminating?.(this.slotIdValue, epoch) })
+    this.notify((): void => { this.callbacks.onTerminating?.(this.slotIdValue, epoch, reason) })
     if (target !== null) {
       try { target.terminate() } catch (_) { }
     }
@@ -381,6 +393,7 @@ export class WorkerSlot {
       this.forceTimer = -1
       if (epoch === this.workerEpochValue && this.slotState === 'TERMINATING') {
         this.stuckFlag = true
+        this.logFault('HOST_WORKER_STUCK')
         this.notify((): void => { this.callbacks.onStuck?.(this.slotIdValue, epoch) })
       }
     }, this.forceTerminateTimeoutMs)

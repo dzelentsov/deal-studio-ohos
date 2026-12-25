@@ -205,7 +205,8 @@ function view(state: AppState): ui.View {
 }`
   try {
     const { vbc2 } = compileVeraSource(source)
-    return { vbc2, stamp: veraStateStamp(vbc2) }
+    return { vbc2, stamp: veraStateStamp(vbc2),
+      programHash: 'sha256:' + require('node:crypto').createHash('sha256').update(vbc2).digest('hex') }
   } catch (error) {
     if (error.diagnostics) error.message += '\n' + JSON.stringify(error.diagnostics)
     throw error
@@ -1367,7 +1368,7 @@ for (const reuse of [false, true]) test('paused old VIEW cannot seed replacement
     assert.equal(f.p.transitioning, true)
     assert.equal(f.p.awaitingReplacement, true)
     assert.equal(record.current, null)
-    assert.deepEqual(record.mailbox.map(entry => entry.kind), ['VIEW', 'SNAPSHOT', 'REPLACE'])
+    assert.deepEqual(record.mailbox.snapshot().map(entry => entry.kind), ['VIEW', 'SNAPSHOT', 'REPLACE'])
     assert.equal(f.p.publicationVersion, oldVersion)
   } finally { resume() }
   assert.equal(decode(await finish(oldSnapshot)).n, reuse ? 0 : 17)
@@ -2035,7 +2036,7 @@ for (const slow of [true, false]) test((slow ? 'slow' : 'fast') + ' ticker ' + (
   assert(timers.get(debounce).at > now, 'debounce must not be due when the ticker fires')
   const drainTimer = f.h.drainTimer
   timers.get(timerId).callback()
-  assert.deepEqual(record.mailbox.map(entry => entry.kind), slow ? ['TICK_FIRING'] : [])
+  assert.deepEqual(record.mailbox.snapshot().map(entry => entry.kind), slow ? ['TICK_FIRING'] : [])
   if (slow) assert.equal(timers.get(f.h.drainTimer)?.delay, 0, 'ticker delivery must be deferred')
   else assert.equal(f.h.drainTimer, drainTimer, 'pending edits block hot admission')
   assert.equal(running.lastFire, last)
@@ -2066,7 +2067,7 @@ for (const slow of [true, false]) test((slow ? 'slow' : 'fast') + ' ticker ' + (
     await pump()
     assert.deepEqual((await f.state()).order, ['field'])
     timers.get(timerId).callback()
-    assert.deepEqual(record.mailbox.map(entry => entry.kind), ['HOT_TICK'])
+    assert.deepEqual(record.mailbox.snapshot().map(entry => entry.kind), ['HOT_TICK'])
     await pump()
     const state = await f.state()
     assert.deepEqual(state.order, ['field', 'tick'])
