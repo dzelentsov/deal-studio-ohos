@@ -256,20 +256,38 @@ export interface WorkerActorReady {
   spawnId: string
   vmGeneration: number
   firstFrameSeq: number
+  afterFrameSeq?: number
+  handoff?: boolean
+  stopEpoch?: number
+}
+
+export interface WorkerHandoff {
+  type: 'HANDOFF'
+  appId: string
+  spawnId: string
+  vmGeneration: number
+  oldAppId: string
+  oldSpawnId: string
+  oldGeneration: number
+  paused: boolean
 }
 
 export interface WorkerSpawnFailed {
   type: 'SPAWN_FAILED'
   appId: string
   spawnId: string
+  targetAppId?: string
   kind: string
   message: string
+  fatal?: boolean
 }
 
 /** Cumulative per actor, sent at most once after a drain pass in which a count changed (§6.3). */
 export interface WorkerConsumed {
   type: 'CONSUMED'
   appId: string
+  spawnId: string
+  vmGeneration: number
   input: number
   critical: number
   inputCompleted: number

@@ -20,6 +20,7 @@ export interface StateIoOptions {
   directoryFsync: 'REQUIRED' | 'UNSUPPORTED'
   lockTimeoutMs?: number
   tmpOrphanAgeMs?: number
+  deferAbsentLockToPublication?: boolean
 }
 
 export type LoadKind = 'READY' | 'ABSENT' | 'LOST' | 'UNAVAILABLE'
@@ -354,6 +355,7 @@ export class StateIo {
   private directoryFsync: 'REQUIRED' | 'UNSUPPORTED'
   private lockTimeoutMs: number
   private tmpOrphanAgeMs: number
+  private readonly deferAbsentLockToPublication: boolean
   private readonly telemetryClock: () => number
 
   constructor(root: string, options: StateIoOptions,
@@ -368,6 +370,7 @@ export class StateIo {
     this.directoryFsync = options.directoryFsync
     this.lockTimeoutMs = options.lockTimeoutMs === undefined ? 100 : options.lockTimeoutMs
     this.tmpOrphanAgeMs = options.tmpOrphanAgeMs === undefined ? 60000 : options.tmpOrphanAgeMs
+    this.deferAbsentLockToPublication = options.deferAbsentLockToPublication === true
     if (!Number.isSafeInteger(this.lockTimeoutMs) || this.lockTimeoutMs < 0 ||
         !Number.isSafeInteger(this.tmpOrphanAgeMs) || this.tmpOrphanAgeMs < 0) {
       throw new StateIoError('STATE_VALIDATION_FAILED', 'options')
@@ -686,6 +689,10 @@ export class StateIo {
       if (main.kind === 'IO') {
         return unavailable(main.error as StateIoError)
       }
+      if (this.deferAbsentLockToPublication && main.kind === 'ABSENT' &&
+          this.readFile(paths.backup, appId, 'load-backup').kind === 'ABSENT') {
+        return { kind: 'ABSENT' }
+      }
       lock = this.acquire(paths, metrics)
       if (lock === null) { return unavailable(new StateIoError('STATE_LOCK_UNAVAILABLE', 'recovery-lock')) }
       this.checkRoot()
@@ -950,7 +957,7 @@ export class StateIo {
       if (backupDurationMs !== undefined) { result.backupDurationMs = backupDurationMs }
       return result
     } catch (error) { return refused(error, 'commit') }
-    finally { releaseLock(lock) }
+    finally { this.releaseWriterLock(lock, 'commit') }
   }
 
   publishGeneration(request: PublishGenerationRequest): CommitResult {
@@ -1005,6 +1012,17 @@ export class StateIo {
       this.safeWrite(paths.main, paths.directory, text, 'publication-main')
       return { status: 'COMMITTED', revision: current.revision, backup: 'SKIPPED' }
     } catch (error) { return refused(error, 'publication') }
-    finally { releaseLock(lock) }
+    finally { this.releaseWriterLock(lock, 'publication') }
+  }
+
+  private releaseWriterLock(lock: fs.File | null, stage: string): void {
+    if (!this.deferAbsentLockToPublication) { releaseLock(lock); return }
+    if (lock === null) { return }
+    let error: StateIoError | null = null
+    try { lock.unlock() }
+    catch (issue) { error = new StateIoError('STATE_COMMIT_UNCERTAIN', stage + '-unlock', errorCode(issue)) }
+    try { fs.closeSync(lock) }
+    catch (issue) { error = new StateIoError('STATE_COMMIT_UNCERTAIN', stage + '-close', errorCode(issue)) }
+    if (error !== null) { throw error }
   }
 }

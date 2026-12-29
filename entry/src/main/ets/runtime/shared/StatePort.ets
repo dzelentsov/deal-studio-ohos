@@ -43,6 +43,7 @@ export interface StateRollbackGuard {
 }
 
 export interface StateStoragePort {
+  readonly requiresAbsentPublication?: boolean
   load(appId: string, expectedStamp: string): Promise<LoadResult>
   recoverLost?(appId: string, expectedStamp: string): Promise<LoadResult>
   readHeader(appId: string): Promise<StateHeader | null>

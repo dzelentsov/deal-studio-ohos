@@ -18,6 +18,8 @@ class SlotHostTransport implements WorkerHostTransport {
   post(message: Object): boolean { return this.slot.post(message) }
   setActorCount(count: number): void { this.slot.setActorCount(count) }
   fault(reason: string): void { this.slot.faultCurrent(reason) }
+  reserveWriter(persistKey: string): boolean { return this.slot.reserveWriter(persistKey) }
+  releaseWriter(persistKey: string): void { this.slot.releaseWriter(persistKey) }
 }
 
 export class WorkerSlotPool {

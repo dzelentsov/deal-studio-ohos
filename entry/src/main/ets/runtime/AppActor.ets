@@ -1,5 +1,5 @@
 import { systemDateTime } from '@kit.BasicServicesKit'
-import { VirtualMachine, deserializeVbc2, RuntimeValue, VeraNumberValue,
+import { VirtualMachine, deserializeVbc2, RuntimeTrap, RuntimeValue, VeraNumberValue,
   NULL_VALUE, encodeRuntimeValue, decodeRuntimeValue } from '../vera/VeraInterpreter'
 import { UiHostEnvironment, HostEffect, VeraUiNode, decodeVeraUi } from '../vera/VeraUi'
 import { decodeGfx, GfxOp } from '../vera/VeraGfx'
@@ -11,7 +11,7 @@ import type { ActorHooks, ActorPorts, ActorVersion, TickerDue, TickerFiring } fr
 import { ActorTickers } from './shared/ActorTickers'
 import type { StateServices } from './shared/StateServices'
 import type { ProjectStateRecoveryOwner } from '../vera/ProjectStateMigration'
-import { StateManager, StateManagerOptions } from './StateManager'
+import { StateManager, StateManagerError, StateManagerOptions } from './StateManager'
 import { canonicalPayload, statePayloadBytes, validateEncodedState } from './StateFormat'
 import { ProgramRef, AcquireOptions, RuntimeMode } from './shared/Messages'
 import { StageTrace, StateLifecycleDiag } from './trace/StageTrace'
@@ -73,11 +73,15 @@ export class AppActorTurnError extends Error {
   }
 }
 
+type AppActorPure = (call: AppActorTurnCall, draw?: boolean) => RuntimeValue
+
 export interface AppActorTurnCallbacks {
   snapshot: (snapshot: AppActorTurnSnapshot) => void
   effects: (delivery: AppActorTurnEffects) => void
-  render: (version: AppActorTurnVersion, pure: (call: AppActorTurnCall) => RuntimeValue) => void | Promise<void>
+  render: (version: AppActorTurnVersion, pure: AppActorPure) => void | Promise<void>
   error: (error: AppActorTurnError, rejectsTurn?: boolean) => void
+  timerTrap?: () => void
+  snapshotTooLarge?: () => void
   durable?: () => void
   saved?: (version: AppActorTurnVersion) => void
   resumed?: (changed: boolean) => void
@@ -87,7 +91,7 @@ export class AppActorTurnCoordinator {
   private state: StatePort
   private vm: VirtualMachine
   private host: UiHostEnvironment
-  private readonly mode: RuntimeMode
+  private mode: RuntimeMode
   private policy: CommitPolicy
   private callbacks: AppActorTurnCallbacks
   private currentPhase: AppActorTurnPhase = 'READY'
@@ -227,6 +231,13 @@ export class AppActorTurnCoordinator {
     }
   }
 
+  retargetMemory(state: StateManager, appId: string, mode: RuntimeMode): void {
+    this.assertIdle()
+    if (this.state !== state) { throw new AppActorTurnError('STATE_UNAVAILABLE', 'state') }
+    state.retargetMemory(appId, mode)
+    this.mode = mode
+  }
+
   private assertIdle(): void {
     this.assertWaiting()
     this.assertAdmission()
@@ -279,6 +290,7 @@ export class AppActorTurnCoordinator {
       }
       let tx: StateTransaction | null = null
       let submitted = false
+      let executingVm = false
       let result: StateAcceptanceResult
       let hasEffects = false
       try {
@@ -301,7 +313,9 @@ export class AppActorTurnCoordinator {
         for (let call of admitted) {
           let args = call.useState ? [this.state.getWorkingState()].concat(call.args) : call.args
           if (!this.safety) { this.state.setWorkingState(tx, this.state.getWorkingState()) }
+          executingVm = call.value === undefined
           let value = call.value === undefined ? this.vm.execute(call.entry, args) : call.value
+          executingVm = false
           if (call.prepare !== undefined) { value = call.prepare(value) }
           this.assertOwner(owner)
           this.state.setWorkingState(tx, value)
@@ -325,6 +339,9 @@ export class AppActorTurnCoordinator {
           this.currentPhase = 'FAULTED'
         }
         this.host.pendingEffects = []
+        if (executingVm && error instanceof RuntimeTrap && source !== 'INIT' && source !== 'CARRY') {
+          this.callbacks.timerTrap?.()
+        }
         throw error as Error
       } finally {
         this.host.effectsAllowed = false
@@ -585,7 +602,12 @@ export class AppActorTurnCoordinator {
         this.deliverSnapshot(this.committed(version, result), owner)
       }
     } catch (error) {
-      failure = new AppActorTurnError((error as Error).message, 'snapshot', result)
+      if (this.callbacks.snapshotTooLarge !== undefined && error instanceof StateManagerError &&
+          error.stage === 'payload-size') {
+        this.callbacks.snapshotTooLarge()
+      } else {
+        failure = new AppActorTurnError((error as Error).message, 'snapshot', result)
+      }
     }
     this.assertOwner(owner)
     if (this.currentPhase === 'FAULTED') { throw failure! }
@@ -612,25 +634,29 @@ export class AppActorTurnCoordinator {
       return
     }
     let reading = true
-    let pure = (call: AppActorTurnCall): RuntimeValue => {
+    let pure = (call: AppActorTurnCall, draw?: boolean): RuntimeValue => {
       this.assertOwner(owner)
       this.assertAvailable()
       if (!reading) { throw new AppActorTurnError('STATE_TURN_PENDING', 'view') }
-      return widgetView && call.entry === 'view' ? this.executeWidgetView(call) : this.executePure(call)
+      return widgetView && call.entry === 'view' ? this.executeWidgetView(call) : this.executePure(call, draw)
     }
     try {
       await this.callbacks.render(version, pure)
     } catch (error) {
-      if (failure === null) { failure = new AppActorTurnError((error as Error).message, 'render', result) }
+      if (failure === null) {
+        let kind = error instanceof AppActorTurnError && this.callbacks.timerTrap !== undefined &&
+          (error.kind === 'draw' || error.kind === 'view' || error.kind === 'host') ? error.kind : 'render'
+        failure = new AppActorTurnError((error as Error).message, kind, result)
+      }
     } finally { reading = false }
     this.assertOwner(owner)
     if (failure !== null) { throw failure }
   }
 
-  pure(call: AppActorTurnCall): RuntimeValue {
+  pure(call: AppActorTurnCall, draw?: boolean): RuntimeValue {
     this.assertIdle()
     this.currentPhase = 'EXECUTING'
-    try { return this.executePure(call) }
+    try { return this.executePure(call, draw) }
     catch (error) {
       if (this.mode === 'PREVIEW') { throw error as Error }
       throw this.issue(error as Error, 'view')
@@ -651,7 +677,13 @@ export class AppActorTurnCoordinator {
     } finally { this.host.pendingEffects = [] }
   }
 
-  private executePure(call: AppActorTurnCall): RuntimeValue {
+  private pureFailure(error: Error, draw?: boolean): Error {
+    if (!draw || this.callbacks.timerTrap === undefined || !(error instanceof RuntimeTrap)) { return error }
+    this.callbacks.timerTrap()
+    return new AppActorTurnError(error.message, 'draw')
+  }
+
+  private executePure(call: AppActorTurnCall, draw?: boolean): RuntimeValue {
     let owner = this.owner()
     let root = this.state.getWorkingState()
     if (!this.safety) {
@@ -673,7 +705,7 @@ export class AppActorTurnCoordinator {
             try { this.state.rollbackTurn(tx) } catch (_error) {}
           }
         }
-        throw this.retainFailure(error as Error, 'view')
+        throw this.retainFailure(this.pureFailure(error as Error, draw), 'view')
       }
     }
     let scope = this.vm.beginTurn(new Object(), root)
@@ -685,7 +717,7 @@ export class AppActorTurnCoordinator {
     } catch (error) {
       try { scope.rollback() }
       catch (_error) { this.currentPhase = 'FAULTED' }
-      throw error as Error
+      throw this.pureFailure(error as Error, draw)
     }
   }
 
@@ -998,7 +1030,7 @@ class AppActorMemoryRuntime {
   host: UiHostEnvironment | null = null
   manager: StateManager | null = null
   coordinator: AppActorTurnCoordinator | null = null
-  pureCapability: ((call: AppActorTurnCall) => RuntimeValue) | null = null
+  pureCapability: AppActorPure | null = null
   refreshes: boolean = false
   safety: boolean = true
   mode: RuntimeMode = 'PREVIEW'
@@ -1024,7 +1056,7 @@ export class AppActor implements HostActor {
   private host: UiHostEnvironment | null = null
   private manager: StateManager | null = null
   private coordinator: AppActorTurnCoordinator | null = null
-  private pureCapability: ((call: AppActorTurnCall) => RuntimeValue) | null = null
+  private pureCapability: AppActorPure | null = null
   private refreshes: boolean = false
   private safety: boolean = true
   private mode: RuntimeMode = 'PREVIEW'
@@ -1046,6 +1078,7 @@ export class AppActor implements HostActor {
   private callbacksActive: number = 0
   private pendingInitializations: number = 0
   private env: ActorEnv
+  private timerStopEpoch: number = 0
   readonly tickers: ActorTickers
 
   constructor(ports: ActorPorts, hooks: ActorHooks, traceOwner: Object, services: StateServices,
@@ -1061,7 +1094,7 @@ export class AppActor implements HostActor {
       emitDue: (due: TickerDue): void => { this.ports.emitTickerDue(due) },
       run: (action: string, elapsed: number): Promise<void> =>
         this.dispatch(action, new VeraNumberValue(elapsed), true, 'TICK')
-    })
+    }, ports.workerTickers)
   }
 
   ready(): boolean {
@@ -1071,7 +1104,16 @@ export class AppActor implements HostActor {
       this.coordinator!.phase() !== 'FAULTED'
   }
 
+  readyInMode(mode: RuntimeMode): boolean { return this.mode === mode && this.ready() }
+
   faulted(): boolean { return this.coordinator?.phase() === 'FAULTED' }
+
+  stopEpoch(): number { return this.timerStopEpoch }
+
+  private stopTimerWork(): void {
+    this.timerStopEpoch++
+    this.tickers.stop()
+  }
 
   committedState(): StateSnapshot | null {
     if (this.disposed || this.cancelled || !this.active || this.pendingInitializations !== 0 ||
@@ -1138,8 +1180,7 @@ export class AppActor implements HostActor {
     this.callback(() => this.ports.emitStateSnapshot(encoded, version))
   }
 
-  private async render(version: AppActorTurnVersion,
-      pure: ((call: AppActorTurnCall) => RuntimeValue) | null = null): Promise<void> {
+  private async render(version: AppActorTurnVersion, pure: AppActorPure | null = null): Promise<void> {
     if (this.cancelled || this.disposed || this.muteRender) { return }
     this.align(version)
     this.callbacksActive++
@@ -1306,6 +1347,10 @@ export class AppActor implements HostActor {
               StageTrace.emit(this.traceOwner, 'RESUME_STATE_RELOAD', { changed: changed })
             }
           },
+          timerTrap: this.ports.workerTickers === undefined ? undefined : (): void => this.stopTimerWork(),
+          snapshotTooLarge: this.ports.workerTickers === undefined ? undefined : (): void => {
+            this.callback(() => this.ports.emitError('host', 'HOST_SNAPSHOT_TOO_LARGE'))
+          },
           error: (error: AppActorTurnError, rejectsTurn?: boolean): void => {
             reportedFailure = error
             StageTrace.emit(this.traceOwner, 'ERROR', { kind: error.kind })
@@ -1431,6 +1476,39 @@ export class AppActor implements HostActor {
     try {
       await this.closeRuntime(runtime.coordinator, runtime.manager, false)
     } finally { this.clearEffects() }
+  }
+
+  promoteMemory<T>(sourceAppId: string, targetAppId: string, mode: RuntimeMode, validateFrame: () => T): Promise<T> {
+    return this.enqueue(async (): Promise<T> => {
+      if (!this.ready() || this.mode === 'LIVE_PERSISTENT' || mode === 'LIVE_PERSISTENT') {
+        throw new AppActorTurnError('HOST_PROMOTE_UNSUPPORTED', 'host')
+      }
+      await this.coordinator!.whenSettled()
+      if (!this.ready()) { throw new AppActorTurnError('ACTOR_NOT_READY', 'host') }
+      let previousMode = this.mode
+      let previousViewAt = this.lastViewAt
+      this.coordinator!.retargetMemory(this.manager!, targetAppId, mode)
+      this.mode = mode
+      try {
+        let version = this.version()
+        if (mode === 'LIVE_EPHEMERAL') {
+          try { this.publishSnapshot(this.manager!.captureWorkingSnapshot(), version) }
+          catch (error) {
+            if (!(error instanceof StateManagerError) || error.stage !== 'payload-size') { throw error as Error }
+            this.callback(() => this.ports.emitError('host', 'HOST_SNAPSHOT_TOO_LARGE'))
+          }
+        }
+        await this.render(version)
+        return validateFrame()
+      } catch (error) {
+        if (this.ready()) {
+          this.coordinator!.retargetMemory(this.manager!, sourceAppId, previousMode)
+          this.mode = previousMode
+          this.lastViewAt = previousViewAt
+        }
+        throw error as Error
+      }
+    })
   }
 
   promote(options: AcquireOptions): Promise<void> {
@@ -1584,21 +1662,37 @@ export class AppActor implements HostActor {
     this.host!.effectsAllowed = false
     StageTrace.emit(this.traceOwner, 'EXECUTE', { entry: entry, kind: kind })
     let call: AppActorTurnCall = { entry: entry, args: [], useState: true }
-    return this.pureCapability === null ? this.coordinator!.pure(call) : this.pureCapability!(call)
+    let draw = kind === 'DRAW'
+    return this.pureCapability === null ? this.coordinator!.pure(call, draw) : this.pureCapability!(call, draw)
   }
 
-  view(): VeraUiNode | null {
+  view(reconcileTickers: boolean = true): VeraUiNode | null {
     if (!this.ready()) { return null }
     this.lastViewAt = this.env.now()
-    let nodes = decodeVeraUi(this.pure('view', 'VIEW'))
+    let nodes: VeraUiNode[]
+    try { nodes = decodeVeraUi(this.pure('view', 'VIEW')) }
+    catch (error) {
+      if (this.ports.workerTickers !== undefined && error instanceof RuntimeTrap) {
+        throw new AppActorTurnError(error.message, 'view')
+      }
+      throw error as Error
+    }
     let view = nodes.length === 0 ? null : nodes[0]
-    this.tickers.reconcile(view)
+    if (reconcileTickers) { this.tickers.reconcile(view) }
     return view
   }
 
   draw(entry: string): GfxOp[] {
     if (!this.ready() || entry.length === 0) { return [] }
-    return decodeGfx(this.pure(entry, 'DRAW'))
+    let value = this.pure(entry, 'DRAW')
+    try { return decodeGfx(value) }
+    catch (error) {
+      if (this.ports.workerTickers !== undefined && error instanceof RuntimeTrap) {
+        this.stopTimerWork()
+        throw new AppActorTurnError(error.message, 'draw')
+      }
+      throw error as Error
+    }
   }
 
   buildScene(entry: string): SceneSpec {
