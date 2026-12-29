@@ -1,5 +1,45 @@
 # Changelog
 
+## Worker Thread backend: Stage 2 — Step 6 (implemented; emulator functional evidence green, device measurements open)
+
+### Closed after the promotion checkpoint
+
+- Enabled the direct Stage 2 wire paths on the Worker: `INPUT`, `SURFACE_FRAME`, `REQUEST_VIEW`/`REQUEST_DRAW`, `REFRESH`, `EFFECT_RESULT`, `TICK`, `ATTACH`, `EDITS`/`COMPOSITION`/`PAUSE`/`RESUME`/`STOP_TICKERS`, `BARRIER`, `PROMOTE`, `REPLACE_PROGRAM` and `HANDOFF` now reach `WorkerActorSession` instead of being dropped. Effect result records are bounded by `MAX_PENDING_EFFECTS`; an over-limit effect is reported as `HOST_EFFECT_OVERFLOW` rather than silently retained.
+- Implemented Worker `REPLACE_PROGRAM`: exact source identity and generation+1 validation, isolated tickers/checkpoint, persistent source save, staged new-program frame/snapshot/effects, cutover with a new spawn ID, generation, `frameSeq`/`inputSeq` restart and credit return, then `frame ΓåÆ READY ΓåÆ STATE_SNAPSHOT ΓåÆ effects`. A failure before cutover leaves the source usable.
+- Wired exact-identity `HANDOFF` on the host and the Worker: posted after the registry cutover and before candidate-route work/deferred release; the Worker clears the old source route and returns credits for discarded source work.
+- `ATTACH` no longer re-renders on the initial attach (it used to emit a duplicate startup frame); an attach after the last release or `STOP_TICKERS` re-renders once so the ticker table is rebuilt from the view.
+- Fixed the frame gate so a dropped current frame advances `deliveredFrameSeq`; controls/errors that waited for that frame are then delivered rather than stranded.
+- Fixed a host/Worker parity gap: `WorkerHost` delivered frames, snapshots, effects and error reports only while a lease was `ACTIVE`, so everything accepted before `release()` (but rendered after it) was cached and never reached the subscriber. This is what made the final ordered pointer-up and the oversize ordering gate fail on the emulator. `WorkerHost` now serves `ACTIVE` and `CLOSING` leases, matching `InProcessHost`'s `state !== 'RELEASED'` rule; `onMailboxWritable` stays `ACTIVE`-only because a closing lease cannot post. `BARRIER`'s `last` flag still counts `ACTIVE` only.
+- Fixed effect delivery: the Worker's `EFFECT_REQUEST` carries a batch (`effects[]`), and the host now unwraps it and binds each request's lease; previously the envelope was treated as one effect and every result handler was dropped. The Worker now includes `leaseId` on each effect request.
+- `worker-host-check` covers the new paths and the replace/promote cutover (one `HANDOFF` before the first candidate `INPUT`, generation and sequence reset, old-route input discarded, new frame content), critical-credit backpressure/writable, `PAUSE_DONE`/`RESUME`/`REFRESH`, stale-`stopEpoch` tick rejection, effect-after-acceptance plus result-handler application, and replace-during-transition refusal; **29/29 scenarios passed**. A clean ArkTS build (`hvigorw clean ΓÇª assembleHap`) is green.
+
+### Emulator evidence collected (functionality only)
+
+- Probe 1 (`--ps veraWorkerProbe 1`) passed: default URL, `READY_WORKER`, clean onexit.
+- Probe 2 (`--ps veraWorkerProbe 2`) passed on the emulator after the `CLOSING`-lease fix: initial frame, **225 ordered inputs**, latest-wins, oversize rejection held behind the frame gate, `BACKPRESSURE`/writable retry, `CONSUMED` before release, 5 s idle grace, `STOPPED`/`DESTROY`, clean onexit.
+- Probe 5 (`--ps veraWorkerProbe 5`) completed on the emulator: **224** moves posted, **1** executed and **223** merged, last post to subscriber **74 ms**, writable **23 ms**, moves drained **23 ms**, release **90 ms**, **225/225** credits returned, ordered retry `inputSeq: 1`, clean exit.
+- `surface-roulette.vera` rendered correctly through `--ps proofSource` (wheel, bank/stake/spins, `TAP` centre), exercising surface frames on the Worker.
+- Measurement probes 3/4/6 are deliberately not run on the emulator: it can prove functionality but not the `S2-Mn` timings.
+
+### Remaining for acceptance
+
+- Device evidence is still open for the measured parts: S2-AC-04 timings, S2-AC-07ΓÇô11, S2-AC-13, S2-AC-14 and S2-AC-19. Only a device (via the small measurement applications) can supply the `S2-Mn` timings.
+- Fixture-only persistence packaging and writer fencing need device/emulator runs: no new writer until the previous native Worker exited and publication was confirmed; committed snapshots, final save, checkpoint and `PAUSE_DONE`; stuck-Worker, orphan-lock and teardown-unlock cases. Production persistent actors remain on `InProcessHost`.
+
+### Implemented at the promotion checkpoint
+
+- Implemented in-place ephemeral `PROMOTE` on the Worker. It preserves the actor, VM, working state, spawn ID and generation without reloading the program or running `widgetRefresh`. It drains source frames and encodes and size-checks the target frame before switching identities. A recoverable failure before cutover leaves the source usable; after cutover, `PROMOTED` names the target and carries the accepted frame sequence. Persistent promotion remains unsupported on Worker.
+- Added host-side transition gating for `PROMOTED` and replacement `READY`: match exact identities, wait for the candidate frame and preceding source controls, acknowledge transport frames before installing the new handle, and defer release across cutover. Added identity-scoped `CONSUMED` accounting, transition failure correlation, and the `HANDOFF` message and Worker session alias logic. The host sender and top-level Worker receiver for `HANDOFF` are not wired yet.
+- Added or extended Worker groundwork for critical and ticker credits, snapshot and release barriers, and frame-gated `STATE_SNAPSHOT` publication. The snapshot policy is working state at revision 0 for accepted mutating `LIVE_EPHEMERAL` turns, committed state only for `LIVE_PERSISTENT`, and none for `PREVIEW`; oversize snapshots are reported without rolling back state. Direct Stage 2 message dispatch is still disabled, so this is not end-to-end behavior or acceptance evidence.
+
+### Remaining for completion
+
+- Implement `REPLACE_PROGRAM` with exact source/candidate identity checks and a fresh actor with isolated timers. Stage the first frame, snapshot and eligible init/refresh effects before cutover; retire the source and return credits for discarded work without reviving a fenced writer.
+- Wire exact-identity FIFO `HANDOFF` on both sides. Post it after the last source-route message and before candidate-route work, including reentrant callbacks and deferred release. Verify both reply/frame arrival orders, stale traffic, corrupt frames and timeout with queued release.
+- Finish the direct Stage 2 wire paths for receipt-time controls, refresh, effects, and tickers/surfaces. Verify independent and mixed saturation of the 224 input / 16 critical / 16 Worker ticker slots, effect backpressure, stale timer rejection via `stopEpoch`, snapshot cadence and size limits, and one fault notification per subscriber before calling the step complete.
+- Verify fixture-only persistence packaging and writer fencing: no new writer until the previous native Worker exits and publication is confirmed under `commit.lock`; test committed snapshots, final save, checkpoint and `PAUSE_DONE`, plus stuck-Worker, orphan-lock and teardown-unlock failures. Production persistent actors stay on `InProcessHost`.
+- **Verification:** staged and unstaged `git diff --check` passed at the promotion checkpoint. No build, harness or device tests were run for that checkpoint. An unsigned ArkTS build and focused acceptance runs remain open: S2-AC-04, S2-AC-07–11, S2-AC-13, S2-AC-14 and S2-AC-19.
+
 ## Worker Thread backend: Stage 2 — Step 4/5 review fixes
 
 - A turn that builds no frame (unchanged commit) or an oversized one now publishes an empty frame carrying `appliedSeq`; `HOST_FRAME_UNAVAILABLE` is no longer sent for inputs.
@@ -48,7 +88,7 @@
 - Added `WorkerHost` and Worker-side ephemeral `AppActor` lifecycle: `SPAWN`/`READY`, synchronous input admission with `inputSeq`, the 224-entry UI-origin non-critical input credit partition, `BACKPRESSURE`, `CONSUMED`/writable retry, and release with 5 s idle grace and `QUIESCE`/`STOPPED`/`DESTROY`.
 - Step 4 closes only the UI-origin non-critical partition of S2-AC-04. The 16 UI-origin critical credits (`REFRESH`/`EFFECT_RESULT`) and 16 Worker-origin ticker slots remain deferred to Step 6. Full S2-AC-04 acceptance is therefore still open.
 - Native probe 2 exercised one ephemeral actor with 225 ordered inputs, backpressure and writable retry, draining before release, and clean `onexit` after the `DESTROY` post (no separate `DESTROY` acknowledgement). The Worker dependency guard excludes ArkUI and `ProjectStore`. This is ephemeral-path evidence, not full lifecycle parity.
-- `STATE_SNAPSHOT` delivery is intentionally deferred to Step 6. `WorkerRuntime` currently provides a no-op `emitStateSnapshot` implementation. Consequently, `LIVE_EPHEMERAL` snapshots are not yet delivered to the registered subscriber on the Worker path. This remains an open implementation item, not an accepted behavioral difference.
+- At Step 4, `WorkerRuntime.emitStateSnapshot` was a no-op. `LIVE_EPHEMERAL` snapshot delivery was deferred to Step 6, not accepted as a behavioral difference. See the Step 6 checkpoint above for current implementation and verification status.
 
 ## Worker Thread backend: Stage 2 — Steps 1–2 closure
 

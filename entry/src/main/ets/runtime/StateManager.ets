@@ -101,7 +101,7 @@ function snapshotDigest(encoded: string): string {
 }
 
 export class StateManager implements StatePort {
-  private readonly appId: string
+  private appId: string
   private readonly stamp: string
   private mode: RuntimeMode
   private readonly stateMaxBytes: number
@@ -565,19 +565,22 @@ export class StateManager implements StatePort {
       throw new StateManagerError('STATE_NOT_READY', 'publication')
     }
     if (this.published && next === undefined) { return this.unchanged('CLEAN') }
-    if (this.loaded.kind === 'ABSENT') {
+    let absent = this.loaded.kind === 'ABSENT'
+    if (absent) {
       if (next !== undefined && next !== 1) {
         this.fault('STATE_CORRUPTED', 'absent-generation')
         return failed('STATE_CORRUPTED', 'absent-generation')
       }
-      this.generation = 1
-      this.loadedGeneration = 0
-      this.revision = 0
-      this.published = true
-      this.phase = 'READY'
-      return this.unchanged('ABSENT')
+      if (this.io().requiresAbsentPublication !== true) {
+        this.generation = 1
+        this.loadedGeneration = 0
+        this.revision = 0
+        this.published = true
+        this.phase = 'READY'
+        return this.unchanged('ABSENT')
+      }
     }
-    let generation = Math.max(this.generation, this.loadedGeneration) + 1
+    let generation = absent ? 1 : Math.max(this.generation, this.loadedGeneration) + 1
     if (next !== undefined && next !== generation || !validCounter(generation)) {
       this.fault('STATE_CORRUPTED', 'generation-capacity')
       return failed('STATE_CORRUPTED', 'generation-capacity')
@@ -589,21 +592,23 @@ export class StateManager implements StatePort {
       if (this.isTerminal()) { return failed('STATE_UNAVAILABLE', 'publication-invalidated') }
       let request: PublishGenerationRequest = {
         operationId: this.nextId(), appId: this.appId, nextVmGeneration: generation,
-        expectedSource: this.loaded.format === 'LEGACY' ? 'LEGACY' : this.loaded.source as 'MAIN' | 'BAK',
-        expectedRevision: this.revision, expectedStamp: this.loaded.stamp as string
+        expectedSource: absent ? 'ABSENT' : this.loaded.format === 'LEGACY' ? 'LEGACY' : this.loaded.source as 'MAIN' | 'BAK',
+        expectedRevision: this.revision, expectedStamp: absent ? this.stamp : this.loaded.stamp as string
       }
       let result = await this.submitPublication(request, beforeSubmit)
       if (result.status === 'FAILED' && result.stage === 'submission-guard') { return result }
       this.emitLockWait('publication', result.lockWaitMs, result.status)
-      if (result.status === 'COMMITTED' || result.status === 'COMMIT_UNCERTAIN') { this.markDurable() }
+      if (!absent && (result.status === 'COMMITTED' || result.status === 'COMMIT_UNCERTAIN')) { this.markDurable() }
       if (this.isTerminal()) { return failed('STATE_UNAVAILABLE', 'publication-invalidated') }
       if (result.status === 'COMMITTED') {
         this.generation = generation
         this.loadedGeneration = generation
         this.published = true
-        this.loaded.format = 'FORMAT2'
-        this.loaded.source = 'MAIN'
-        if (this.loaded.header !== undefined) { this.loaded.header.vmGeneration = generation }
+        if (!absent) {
+          this.loaded.format = 'FORMAT2'
+          this.loaded.source = 'MAIN'
+          if (this.loaded.header !== undefined) { this.loaded.header.vmGeneration = generation }
+        }
         if (this.snapshot !== null) {
           this.snapshot = {
             format: 'FORMAT2',
@@ -1193,6 +1198,16 @@ export class StateManager implements StatePort {
       if (this.reloadAttempts >= this.policy.reloadMaxAttempts) { this.fault('STATE_RELOAD_PENDING', 'resume-header') }
       return { status: this.isFaulted() ? 'FAULTED' : 'RELOAD_PENDING', load: null, discardedDirty: false }
     }
+  }
+
+  retargetMemory(appId: string, mode: RuntimeMode): void {
+    this.assertReady()
+    if (this.mode === 'LIVE_PERSISTENT' || mode === 'LIVE_PERSISTENT' || appId.length === 0 ||
+        this.active !== null || this.pending !== 0 || this.exclusive !== 0 || this.closing) {
+      throw new StateManagerError('STATE_TURN_PENDING', 'memory-retarget')
+    }
+    this.appId = appId
+    this.mode = mode
   }
 
   preparePromotion(): Promise<StateLoadResult> {

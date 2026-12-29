@@ -6,7 +6,7 @@ import { attempt, chain } from './HostTurnResult'
 
 /** The actor surface a frame is built from. FrameBuilder is the only caller of these methods. */
 export interface FrameActor {
-  view(): VeraUiNode | null | Promise<VeraUiNode | null>
+  view(reconcileTickers?: boolean): VeraUiNode | null | Promise<VeraUiNode | null>
   draw(entry: string): GfxOp[] | Promise<GfxOp[]>
   buildScene(entry: string): WorldSpec | Promise<WorldSpec>
 }
@@ -69,8 +69,8 @@ export class FrameBuilder {
     })
   }
 
-  view(actor: FrameActor): VeraUiNode | null | Promise<VeraUiNode | null> {
-    return this.read('view', () => actor.view())
+  view(actor: FrameActor, reconcileTickers: boolean = true): VeraUiNode | null | Promise<VeraUiNode | null> {
+    return this.read('view', () => actor.view(reconcileTickers))
   }
 
   draws(actor: FrameActor, draws: DrawRequest[]): Object[] | Promise<Object[]> {

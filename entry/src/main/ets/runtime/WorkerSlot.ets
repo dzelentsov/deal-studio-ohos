@@ -4,6 +4,11 @@ import { GRACEFUL_TERMINATE_TIMEOUT_MS, HOST_POLICY, PROTOCOL_VERSION, SLOT_STAR
   FORCE_TERMINATE_TIMEOUT_MS, IDLE_WORKER_TTL_MS } from './HostPolicy'
 import type { HostPolicy } from './HostPolicy'
 import type { WorkerInit } from './shared/Messages'
+import { FixtureWriterGate } from './FixtureWriterGate'
+import { isStateFixtureAppId, isWorkerStateFixtureAllowed } from './worker/StateFixture'
+
+const fixtureWriters = new FixtureWriterGate()
+let nextFixtureOwner: number = 0
 
 /** ThreadWorker script URL of §4.1. HostRouter passes another value only for an isolated test build. */
 export const WORKER_ENTRY_URL: string = 'entry/ets/runtime/worker/WorkerEntry.ets'
@@ -40,6 +45,10 @@ function messageType(message: Object): string {
   return typeof value === 'string' ? value as string : ''
 }
 
+function stringField(value: Object | undefined): string {
+  return typeof value === 'string' ? value as string : ''
+}
+
 function numberField(message: Object, key: string): number {
   let value = (message as Record<string, Object>)[key]
   return typeof value === 'number' ? value as number : Number.NaN
@@ -65,6 +74,7 @@ export class WorkerSlot {
   private readonly forceTerminateTimeoutMs: number
   private readonly idleWorkerTtlMs: number
   private readonly callbacks: WorkerSlotCallbacks
+  private readonly fixtureOwner: number
   private worker: worker.ThreadWorker | null = null
   private readonly workerEpochValue: number
   private readonly readyPromise: Promise<void>
@@ -105,6 +115,7 @@ export class WorkerSlot {
     this.baseDir = options.baseDir
     this.policy = policy
     this.testMode = options.testMode === true
+    this.fixtureOwner = isWorkerStateFixtureAllowed(this.baseDir, this.testMode) ? ++nextFixtureOwner : 0
     this.slotStartTimeoutMs = startTimeout
     this.gracefulTerminateTimeoutMs = gracefulTimeout
     this.forceTerminateTimeoutMs = forceTimeout
@@ -185,9 +196,54 @@ export class WorkerSlot {
 
   faultCurrent(reason: string): void { this.fault(this.workerEpochValue, reason) }
 
+  reserveWriter(persistKey: string): boolean {
+    return this.fixtureOwner !== 0 && this.slotState === 'READY' && isStateFixtureAppId(persistKey) &&
+      fixtureWriters.reserve(persistKey, this.fixtureOwner, this.workerEpochValue)
+  }
+
+  releaseWriter(persistKey: string): void {
+    if (this.fixtureOwner !== 0) {
+      fixtureWriters.release(persistKey, this.fixtureOwner, this.workerEpochValue)
+    }
+  }
+
   post(message: Object): boolean {
-    return (this.slotState === 'READY' ||
-      (this.slotState === 'DRAINING' && messageType(message) === 'QUIESCE')) && this.send(message)
+    const type = messageType(message)
+    if (this.slotState !== 'READY' && (this.slotState !== 'DRAINING' || type !== 'QUIESCE')) { return false }
+    if (type === '') { return false }
+    const fields = message as Record<string, Object>
+    if (type === 'SPAWN' && fields['mode'] === 'LIVE_PERSISTENT' &&
+        !this.dispatchWriter(stringField(fields['appId']), stringField(fields['persistKey']))) { return false }
+    if (type === 'REPLACE_PROGRAM' || type === 'PROMOTE') {
+      const options = fields['options']
+      if (options !== undefined) { return false }
+      if (fields['mode'] === 'LIVE_PERSISTENT' && (type !== 'REPLACE_PROGRAM' ||
+          !this.dispatchWriter(stringField(fields['targetAppId']), stringField(fields['persistKey'])))) { return false }
+    }
+    if (type === 'INPUT' && (fields['kind'] === 'REPLACE_PROGRAM' || fields['kind'] === 'PROMOTE')) {
+      const raw = fields['options']
+      const options = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ?
+        raw as Record<string, Object> : fields
+      const nestedMode = stringField(options['mode'])
+      const outerMode = stringField(fields['mode'])
+      if (nestedMode === 'LIVE_PERSISTENT' || outerMode === 'LIVE_PERSISTENT') {
+        if (fields['kind'] !== 'REPLACE_PROGRAM' ||
+            (nestedMode !== '' && outerMode !== '' && nestedMode !== outerMode)) { return false }
+        const appId = stringField(fields['appId'])
+        const targetAppId = fields['targetAppId']
+        const nestedKey = stringField(options['persistKey'])
+        const outerKey = stringField(fields['persistKey'])
+        if ((targetAppId !== undefined && targetAppId !== appId) ||
+            (nestedKey !== '' && nestedKey !== appId) || (outerKey !== '' && outerKey !== appId) ||
+            !this.dispatchWriter(appId, nestedKey || outerKey || appId)) { return false }
+      }
+    }
+    return this.send(message)
+  }
+
+  private dispatchWriter(appId: string, persistKey: string): boolean {
+    return this.fixtureOwner !== 0 && appId === persistKey &&
+      fixtureWriters.dispatch(appId, this.fixtureOwner, this.workerEpochValue)
   }
 
   slot(): number { return this.slotIdValue }
@@ -285,6 +341,7 @@ export class WorkerSlot {
     this.clearTimers()
     this.slotState = 'TERMINATED'
     this.worker = null
+    if (this.fixtureOwner !== 0) { fixtureWriters.onNativeExit(this.fixtureOwner, epoch) }
     this.failStart('HOST_WORKER_EXIT')
     this.notify((): void => { this.callbacks.onTerminated?.(code, slotId, epoch) })
   }

@@ -226,20 +226,205 @@ export interface WorkerSpawn {
   flags: WorkerRuntimeFlags
 }
 
-export interface WorkerInput {
+/**
+ * UI -> Worker actor messages. WorkerHost.wire() fills the route, so a sender writes only the body; the
+ * compiler then checks that body against the one declaration both sides share.
+ */
+export interface WorkerRoute {
+  appId?: string
+  spawnId?: string
+  vmGeneration?: number
+  orderingSegment?: number
+  leaseId?: string
+  /** Set at admission for ordered kinds; 0 for SURFACE_MOVE. */
+  inputSeq?: number
+}
+
+export interface WorkerInputMessage extends WorkerRoute {
   type: 'INPUT'
-  appId: string
-  vmGeneration: number
-  leaseId: string
-  orderingSegment: number
-  /** Set for ordered kinds; 0 for SURFACE_MOVE. */
-  inputSeq: number
   kind: string
   action: string
   payload: InputPayload
   persist: boolean
   draws: DrawRequest[]
   skipIfSame?: boolean
+}
+
+export interface WorkerSurfaceFrame extends WorkerRoute {
+  type: 'SURFACE_FRAME'
+  elapsed: number
+  actions: string[]
+  draws: DrawRequest[]
+  stopEpoch: number
+  resumeFrame?: boolean
+  loopStartedAt?: number
+  worldOnly?: boolean
+  worldStopping?: boolean
+}
+
+export interface WorkerRequestView extends WorkerRoute {
+  type: 'REQUEST_VIEW'
+  draws: DrawRequest[]
+}
+
+export interface WorkerRequestDraw extends WorkerRoute {
+  type: 'REQUEST_DRAW'
+  draws: DrawRequest[]
+}
+
+export interface WorkerTickMessage extends WorkerRoute {
+  type: 'TICK'
+  tickRequestId: string
+  stopEpoch: number
+}
+
+export interface WorkerRefresh extends WorkerRoute {
+  type: 'REFRESH'
+  source: 'APP'
+}
+
+export interface WorkerEffectResultMessage extends WorkerRoute {
+  type: 'EFFECT_RESULT'
+  effectId: number
+  text: string
+}
+
+export interface WorkerStopTickers extends WorkerRoute {
+  type: 'STOP_TICKERS'
+  hold: boolean
+}
+
+export interface WorkerPause extends WorkerRoute {
+  type: 'PAUSE'
+  reason: 'BACKGROUND'
+}
+
+export interface WorkerResume extends WorkerRoute {
+  type: 'RESUME'
+}
+
+export interface WorkerComposition extends WorkerRoute {
+  type: 'COMPOSITION'
+  composing: boolean
+}
+
+export interface WorkerEdits extends WorkerRoute {
+  type: 'EDITS'
+  uncommitted: boolean
+  pending: boolean
+}
+
+export interface WorkerAttach extends WorkerRoute {
+  type: 'ATTACH'
+  tickerEnabled: boolean
+}
+
+export interface WorkerBarrierMessage extends WorkerRoute {
+  type: 'BARRIER'
+  barrierId: number
+  kind: 'RELEASE' | 'SNAPSHOT' | 'IDLE'
+  saveState: boolean
+  last: boolean
+}
+
+export interface WorkerPromote extends WorkerRoute {
+  type: 'PROMOTE'
+  targetAppId: string
+  mode: RuntimeMode
+  persistKey: string
+}
+
+export interface WorkerReplaceProgram extends WorkerRoute {
+  type: 'REPLACE_PROGRAM'
+  targetAppId: string
+  mode: RuntimeMode
+  persistKey: string
+  oldSpawnId: string
+  oldGeneration: number
+  program: ProgramRef
+  vmGenerationHint: number
+  seedState: string
+  flags: WorkerRuntimeFlags
+}
+
+/** Worker -> UI control messages. The session stamps identity and the frame gate before posting. */
+export interface WorkerStamp {
+  appId?: string
+  spawnId?: string
+  vmGeneration?: number
+  afterFrameSeq?: number
+}
+
+export interface WorkerTickDue extends WorkerStamp {
+  type: 'TICK_DUE'
+  tickRequestId: string
+  tickerId: string
+  elapsed: number
+  stopEpoch: number
+}
+
+export interface WorkerPauseDone extends WorkerStamp {
+  type: 'PAUSE_DONE'
+  durable: boolean
+  leaseId: string
+}
+
+export interface WorkerPromoted extends WorkerStamp {
+  type: 'PROMOTED'
+  targetAppId: string
+}
+
+export interface WorkerBarrierDone extends WorkerStamp {
+  type: 'BARRIER_DONE'
+  barrierId: number
+  ok: boolean
+  appliedSeq: number
+  encoded?: string
+  error?: string
+}
+
+export interface WorkerStateSnapshot extends WorkerStamp {
+  type: 'STATE_SNAPSHOT'
+  encoded: string
+  stateRevision: number
+  runtimeMode: RuntimeMode
+  stamp: string
+}
+
+export interface WorkerCommitted extends WorkerStamp {
+  type: 'COMMITTED'
+  stateRevision: number
+  projectId: string
+  durable: boolean
+}
+
+export interface WorkerEffectItem {
+  appId: string
+  vmGeneration: number
+  stateRevision: number
+  runtimeMode: RuntimeMode
+  effectId: number
+  kind: string
+  rawTarget: string
+  params: string[]
+  resultHandler: string
+  mode: string
+  leaseId: string
+}
+
+export interface WorkerEffectBatch extends WorkerStamp {
+  type: 'EFFECT_REQUEST'
+  effects: WorkerEffectItem[]
+}
+
+/** An ERROR held back until the turn's acceptance boundary. */
+export interface WorkerQueuedError extends WorkerStamp {
+  type: 'ERROR'
+  kind: string
+  message: string
+  fatal: boolean
+  appliedSeq: number
+  stopEpoch: number
 }
 
 export interface WorkerFrameAck {
@@ -256,20 +441,38 @@ export interface WorkerActorReady {
   spawnId: string
   vmGeneration: number
   firstFrameSeq: number
+  afterFrameSeq?: number
+  handoff?: boolean
+  stopEpoch?: number
+}
+
+export interface WorkerHandoff {
+  type: 'HANDOFF'
+  appId: string
+  spawnId: string
+  vmGeneration: number
+  oldAppId: string
+  oldSpawnId: string
+  oldGeneration: number
+  paused: boolean
 }
 
 export interface WorkerSpawnFailed {
   type: 'SPAWN_FAILED'
   appId: string
   spawnId: string
+  targetAppId?: string
   kind: string
   message: string
+  fatal?: boolean
 }
 
 /** Cumulative per actor, sent at most once after a drain pass in which a count changed (§6.3). */
 export interface WorkerConsumed {
   type: 'CONSUMED'
   appId: string
+  spawnId: string
+  vmGeneration: number
   input: number
   critical: number
   inputCompleted: number
@@ -287,6 +490,8 @@ export interface WorkerActorError {
   appliedSeq: number
   stopEpoch: number
   fatal: boolean
+  bytes?: number
+  limit?: number
 }
 
 export interface WorkerQuiesce {

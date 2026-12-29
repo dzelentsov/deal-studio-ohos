@@ -18,6 +18,11 @@ export const TICK_FLUSH_TIMEOUT_MS: number = 2000
 /** Worker mailbox credits of §6.3: UI-origin non-critical and critical partitions. */
 export const MAILBOX_INPUT_SLOTS: number = 224
 export const MAILBOX_CRITICAL_SLOTS: number = 16
+export const MAILBOX_WORKER_TICK_SLOTS: number = 16
+export const MAX_PENDING_EFFECTS: number = 256
+/** §11.1: a further ordinary barrier is refused; RELEASE stays admissible. */
+export const MAX_PENDING_BARRIERS: number = 32
+export const MAX_PENDING_TICK_REQUESTS: number = 256
 
 /** Worker protocol version of §5.1/§5.2; a HELLO with any other value ends the slot with PROTOCOL_MISMATCH. */
 export const PROTOCOL_VERSION: number = 2

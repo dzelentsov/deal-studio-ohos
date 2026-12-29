@@ -45,6 +45,14 @@ function view(state: AppState): ui.View {
 }
 ```
 
+## Worker ticker integration (Stage 2, Step 6)
+
+The actor-side path is opt-in via `ActorPorts.workerTickers`. The Worker runner and UI protocol do not use it yet.
+
+- Append each `enqueue(entry)` token at the tail of the actor's FIFO, reserving one of the 16 Worker-origin slots without spending UI credits or assigning `inputSeq`. Never run the VM inline. Return `false` on refusal. Advance `segment()` on ordered admission, barriers and a resume that changes a UI pause gate; the actor separately fences coalescing on UI lease membership changes. `discard(entry)` removes that exact token without moving other entries. At the head, call `runWorkerFiring(entry, hostValid)` even for invalid entries so the actor releases the slot without consuming its elapsed sample. Call `retryWorkerFirings()` after each drain pass and schedule another pass if it adds work.
+- Send `TICK_DUE` to the UI. The UI admits pending edits before posting the ordered `TICK`. On Worker receipt, check `flushTicker(requestId)`, append the ordered entry, and call `admitFlush(requestId)` synchronously with admission. Count rejected or stale UI entries as consumed. At the head, call `runFlushed(requestId, hostValid)` even if lease or epoch validation failed. A refused, expired or gated tick does not consume elapsed. Do not send an extra `TICK_DUE` while an admitted request is waiting to run.
+- Read `actor.stopEpoch()` when reporting `ERROR`. The UI stamps `TICK` and `SURFACE_FRAME`, not user input, with the most recent epoch it has seen. The runner consumes older timer-driven entries without executing them. Actor-local hot tokens are invalidated at the trap; generation and lease checks remain the runner's responsibility. The next successful `view` rebuilds the stopped table.
+
 ## Checks and limits
 
 `node tools/vera-harness/multiscreen-check.js` exercises shared state, same-screen retention, remounting, stale inputs/actions, surface teardown, screen/global ticker lifetimes and Back using the real VM and extracted renderer methods. `proof-sheet.js` understands Screen boundaries for approximate host SVG proofs; it is not native rendering evidence.

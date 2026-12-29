@@ -1,8 +1,8 @@
 import type { VeraUiNode } from '../../vera/VeraUi'
-import { HOST_POLICY, TICK_FLUSH_TIMEOUT_MS } from '../HostPolicy'
+import { HOST_POLICY, MAILBOX_WORKER_TICK_SLOTS, TICK_FLUSH_TIMEOUT_MS } from '../HostPolicy'
 import { StageTrace } from '../trace/StageTrace'
 import type { ActorEnv } from './ActorEnv'
-import type { ActorTicker, TickerDue, TickerFiring } from './ActorPorts'
+import type { ActorTicker, TickerDue, TickerFiring, WorkerTickerEntry, WorkerTickerPorts } from './ActorPorts'
 
 /** Flags the UI pushes; they decide whether a firing runs (spec 9.3). */
 export class TickerGates {
@@ -49,6 +49,20 @@ class RunningTicker {
   }
 }
 
+class WorkerTickSlot implements WorkerTickerEntry {
+  readonly ticker: ActorTicker
+  readonly segment: number
+  readonly leaseRevision: number
+  firing: TickerFiring
+
+  constructor(firing: TickerFiring, segment: number, leaseRevision: number) {
+    this.ticker = firing.ticker
+    this.segment = segment
+    this.leaseRevision = leaseRevision
+    this.firing = firing
+  }
+}
+
 class PendingTickFlush {
   requestId: string
   firing: TickerFiring
@@ -71,20 +85,30 @@ export class ActorTickers {
   private env: ActorEnv
   private traceOwner: Object
   private hooks: ActorTickerHooks
+  private worker: WorkerTickerPorts | undefined
+  private workerSlots: Map<string, WorkerTickSlot> = new Map<string, WorkerTickSlot>()
+  private workerRetries: Map<string, TickerFiring> = new Map<string, TickerFiring>()
   private running: Map<string, RunningTicker> = new Map<string, RunningTicker>()
   private flushes: Map<string, PendingTickFlush> = new Map<string, PendingTickFlush>()
   /** UI leases of the subscriber that can run tickers; a lease's flags count only while it is listed. */
   private uiLeases: string[] = []
+  private leaseRevision: number = 0
   private leaseGates: Map<string, TickerGates> = new Map<string, TickerGates>()
 
-  constructor(env: ActorEnv, traceOwner: Object, hooks: ActorTickerHooks) {
+  constructor(env: ActorEnv, traceOwner: Object, hooks: ActorTickerHooks, worker?: WorkerTickerPorts) {
     this.env = env
     this.traceOwner = traceOwner
     this.hooks = hooks
+    this.worker = worker
   }
 
   attachUi(leaseIds: string[]): void {
-    if (this.uiLeases.some((id: string): boolean => leaseIds.indexOf(id) < 0)) { this.cancelFlushes() }
+    let removed = this.uiLeases.some((id: string): boolean => leaseIds.indexOf(id) < 0)
+    if (removed) { this.cancelFlushes() }
+    if (this.worker !== undefined && (removed || this.uiLeases.length !== leaseIds.length)) {
+      this.leaseRevision++
+      this.workerRetries.clear()
+    }
     this.uiLeases = leaseIds.slice()
     if (this.uiLeases.length === 0 || this.allHeld()) { this.stop() }
   }
@@ -151,13 +175,17 @@ export class ActorTickers {
       if (running !== undefined) {
         if (running.ticker.action !== node.action) {
           this.cancelFlushOf(id)
+          this.clearWorkerTicker(id)
           running.ticker = this.ticker(id, interval, node.action)
         }
         return
       }
       let started = new RunningTicker(this.ticker(id, interval, node.action), this.env.now())
       this.running.set(id, started)
-      this.env.startTimer('ticker:' + id, interval, (): void => this.fire(id, started))
+      this.env.startTimer('ticker:' + id, interval, (): void => {
+        this.fire(id, started)
+        this.retryWorkerFirings()
+      })
     })
   }
 
@@ -168,6 +196,27 @@ export class ActorTickers {
     this.issue(firing)
   }
 
+  runWorkerFiring(entry: WorkerTickerEntry, hostValid: boolean): void | Promise<void> {
+    let id = entry.ticker.tickerId
+    let slot = this.workerSlots.get(id)
+    if (slot === undefined || slot !== entry) { return }
+    this.workerSlots.delete(id)
+    if (!hostValid || !this.workerEligible()) { return }
+    return this.runFiring(slot.firing)
+  }
+
+  retryWorkerFirings(): void {
+    if (!this.workerEligible()) { return }
+    for (let firing of this.workerRetries.values()) {
+      let id = firing.ticker.tickerId
+      if (!firing.ticker.isCurrent()) {
+        this.workerRetries.delete(id)
+      } else if (!this.workerSlots.has(id) && this.allowed(firing.ticker, true) && !this.enqueueWorkerFiring(firing)) {
+        break
+      }
+    }
+  }
+
   /** The ticker of a request the UI may still complete; undefined when stale, expired or already completed. */
   flushTicker(requestId: string): ActorTicker | undefined {
     let request = this.find(requestId)
@@ -176,23 +225,28 @@ export class ActorTickers {
       this.cancel(request)
       return undefined
     }
-    return request.firing.ticker
+    let ticker = request.firing.ticker
+    if (this.worker !== undefined && (!this.workerEligible() || !this.allowed(ticker, false))) { return undefined }
+    return ticker
   }
 
   /** The host queued the TICK behind the flushed inputs: the timeout no longer applies. */
-  admitFlush(requestId: string): void {
+  admitFlush(requestId: string): boolean {
+    if (this.worker !== undefined && this.flushTicker(requestId) === undefined) { return false }
     let request = this.find(requestId)
-    if (request === undefined) { return }
+    if (request === undefined) { return false }
     request.admitted = true
     this.env.stopTimer(this.timeoutId(requestId))
     StageTrace.emit(this.traceOwner, 'TICK_FLUSHED', { tickerId: request.firing.ticker.tickerId })
+    return true
   }
 
   /** The queued TICK reached the head of the mailbox. hostValid covers the host's lease and record checks. */
   runFlushed(requestId: string, hostValid: boolean): void | Promise<void> {
     let request = this.find(requestId)
-    if (request === undefined) { return }
+    if (request === undefined || (this.worker !== undefined && !request.admitted)) { return }
     this.cancel(request)
+    if (this.worker !== undefined && !this.workerEligible()) { return }
     let ticker = request.firing.ticker
     if (!hostValid || !ticker.isCurrent() || !this.allowed(ticker, false)) { return }
     return this.deliver(request.firing, false)
@@ -208,10 +262,11 @@ export class ActorTickers {
   }
 
   private fire(id: string, started: RunningTicker): void {
-    if (this.running.get(id) !== started || !this.hooks.alive()) { return }
+    if (this.running.get(id) !== started || !this.hooks.alive() ||
+        (this.worker !== undefined && !this.workerEligible())) { return }
     let ticker = started.ticker
     let now = this.env.now()
-    let hot = ticker.interval < HOST_POLICY.slowTickerThresholdMs
+    let hot = ticker.interval < (this.worker?.slowTickerThresholdMs ?? HOST_POLICY.slowTickerThresholdMs)
     if (!this.allowed(ticker, hot)) { return }
     let firing: TickerFiring = { ticker: ticker, firedAt: now, hot: hot,
       peekElapsed: (): number => ticker.isCurrent() ? Math.round(Math.max(0, now - started.lastFire)) : 0,
@@ -229,9 +284,50 @@ export class ActorTickers {
       } else if (!request.admitted) {
         if (firing.firedAt >= request.firing.firedAt) { request.firing = firing }
         return
+      } else if (this.worker !== undefined) {
+        return
       }
     }
-    this.hooks.enqueue(firing)
+    if (this.worker === undefined) {
+      this.hooks.enqueue(firing)
+    } else {
+      if (hot) {
+        let slot = this.workerSlots.get(id)
+        if (slot !== undefined && slot.segment === this.worker!.segment() && slot.leaseRevision === this.leaseRevision) {
+          slot.firing = firing
+        } else {
+          this.workerRetries.set(id, firing)
+        }
+      } else {
+        this.issue(firing)
+      }
+    }
+  }
+
+  private enqueueWorkerFiring(firing: TickerFiring): boolean {
+    let worker = this.worker!
+    let id = firing.ticker.tickerId
+    if (this.workerSlots.has(id) || this.workerSlots.size >= MAILBOX_WORKER_TICK_SLOTS) { return false }
+    let slot = new WorkerTickSlot(firing, worker.segment(), this.leaseRevision)
+    if (!worker.enqueue(slot)) { return false }
+    this.workerSlots.set(id, slot)
+    this.workerRetries.delete(id)
+    return true
+  }
+
+  private discardWorkerSlot(slot: WorkerTickSlot): void {
+    this.workerSlots.delete(slot.ticker.tickerId)
+    this.worker!.discard(slot)
+  }
+
+  private clearWorkerTicker(id: string): void {
+    this.workerRetries.delete(id)
+    let slot = this.workerSlots.get(id)
+    if (slot !== undefined) { this.discardWorkerSlot(slot) }
+  }
+
+  private workerEligible(): boolean {
+    return this.worker !== undefined && this.hooks.alive() && this.uiLeases.length > 0 && !this.allHeld()
   }
 
   private reported(flag: (gates: TickerGates) => boolean): boolean {
@@ -298,6 +394,7 @@ export class ActorTickers {
     this.running.delete(id)
     this.env.stopTimer('ticker:' + id)
     this.cancelFlushOf(id)
+    this.clearWorkerTicker(id)
   }
 
   private timeoutId(requestId: string): string { return 'flush:' + requestId }

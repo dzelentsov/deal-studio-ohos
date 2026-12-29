@@ -944,7 +944,11 @@ function view(state: AppState): ui.View {
         }
         frames++
       },
-      fail,
+      (reason: string): void => {
+        fail(reason + ' [frames=' + frames.toString() + ' oversizeSeen=' + oversizeSeen.toString() +
+          ' oversizeDelivered=' + oversizeDelivered.toString() +
+          ' unavailableDelivered=' + unavailableDelivered.toString() + ']')
+      },
       (): void => {
         const resume = retry
         retry = null
@@ -1088,7 +1092,12 @@ function view(state: AppState): ui.View {
         if (type !== 'STOPPED' || faulted) { return }
         if (!released || !upSeen || movesExecuted < 1 || latestToSubscriberMs < 0 ||
             burstToWritableMs < 0 || burstToMovesDrainedMs < 0 || host.record(appId) !== undefined) {
-          fail('missing final frame, credit recovery, release, or DESTROY')
+          fail('missing final frame, credit recovery, release, or DESTROY' +
+            ' [released=' + released.toString() + ' upSeen=' + upSeen.toString() +
+            ' movesExecuted=' + movesExecuted.toString() + ' latestToSubscriberMs=' + latestToSubscriberMs.toString() +
+            ' burstToWritableMs=' + burstToWritableMs.toString() +
+            ' burstToMovesDrainedMs=' + burstToMovesDrainedMs.toString() +
+            ' consumed=' + consumed.toString() + ' completed=' + completed.toString() + ']')
           return
         }
         stopped = true

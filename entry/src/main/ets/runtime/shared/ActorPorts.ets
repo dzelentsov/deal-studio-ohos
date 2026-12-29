@@ -22,6 +22,17 @@ export interface TickerFiring {
   readonly takeElapsed: () => number
 }
 
+export interface WorkerTickerEntry {
+  readonly ticker: ActorTicker
+}
+
+export interface WorkerTickerPorts {
+  slowTickerThresholdMs: number
+  segment: () => number
+  enqueue: (entry: WorkerTickerEntry) => boolean
+  discard: (entry: WorkerTickerEntry) => void
+}
+
 export interface TickerDue {
   tickRequestId: string
   tickerId: string
@@ -57,6 +68,7 @@ export interface ActorPorts {
   enqueueTickerFiring: (firing: TickerFiring) => void
   /** FLUSH_AWARE only. */
   emitTickerDue: (due: TickerDue) => void
+  workerTickers?: WorkerTickerPorts
 }
 
 /** What an AppActor asks of its turn runner or coordinates with it; never a protocol message by itself. */

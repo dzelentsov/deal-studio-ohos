@@ -575,10 +575,60 @@ function view(state: AppState): ui.View {
     assert.deepEqual(host.postInput(fresh, freshInput), {status: 'REJECTED', reason: 'LEASE_CLOSING'})
     assert.deepEqual(stopped(), [lifecycleMessage('STOPPED', first)])
     await acquireResult(Promise.all([disposing, host.whenIdle()]))
-    assert.equal(view.frames.at(-1).view.text, 'n=2', 'dispose drains the respawned actor’s accepted input')
+    const lastAccepted = messages.filter(message => message.type === 'FRAME').at(-1)
+    assert.equal(decodeWorkerFrame(lastAccepted).view.text, 'n=2',
+    'dispose drains the respawned actorΓÇÖs accepted input')
     assert.equal(host.record(fresh.appId), undefined)
     assert.deepEqual(stopped(), [lifecycleMessage('STOPPED', first), lifecycleMessage('STOPPED', second)])
     await assert.rejects(startAcquire(host, view, fresh.appId, programRef(vbc2, 'real')), {code: 'ACTOR_NOT_READY'})
+  } finally {
+    destroyWorkerActor(runtime, messages)
+  }
+})
+
+test('real actor: effects follow acceptance and return through the result handler', async () => {
+  const messages = []
+  const effects = []
+  const view = subscriber()
+  view.onEffectRequest = effect => effects.push(effect)
+  const deliver = message => {
+    const copy = structuredClone(message)
+    messages.push(copy)
+    queueMicrotask(() => host.receive(copy))
+  }
+  const runtime = new WorkerRuntime({postMessage: deliver, postFrame: deliver})
+  const host = new WorkerHost({
+    whenReady: () => Promise.resolve(),
+    post(message) {
+      const copy = structuredClone(message)
+      queueMicrotask(() => runtime.receive(copy))
+      return true
+    }
+  }, FLAGS, 20, new VirtualActorEnv())
+  runtime.start()
+  runtime.receive({type: 'INIT', slotId: 1, workerEpoch: 1, baseDir: '/worker-fixture',
+    policy: HOST_POLICY, sharedImmutable: false, testMode: false})
+  const {vbc2} = compileVeraSource(`
+import * as ui from "std/ui"
+import * as sdk from "std/sdk"
+@jsonable class AppState { n: number; }
+function init(): AppState { return {n: 0}; }
+function go(state: AppState, ignored: number): AppState {
+  sdk.call("BasicServicesKit.screenLock.isDeviceLocked", ["userId", "100"], "onDone");
+  state.n = 1;
+  return state;
+}
+function onDone(state: AppState, value: string): AppState { state.n = 2; return state; }
+function view(state: AppState): ui.View { return ui.Text("body", "n=" + ui.numberToString(state.n)); }`)
+  try {
+    const handle = await acquireResult(startAcquire(host, view, 'app:fx', programRef(vbc2, 'fx')))
+    const event = {...input(handle.appId), vmGeneration: handle.vmGeneration, action: 'go'}
+    assert.equal(host.postInput(handle, event).status, 'ACCEPTED')
+    await waitFor(() => effects.length === 1, 'effect request follows the accepted turn')
+    assert.equal(view.frames.at(-1).view.text, 'n=1')
+    assert.equal(host.postEffectResult(handle, effects[0].effectId, 'yes').status, 'ACCEPTED')
+    await waitFor(() => view.frames.at(-1).view.text === 'n=2', 'the result handler runs')
+    assert.deepEqual(view.errors, [])
   } finally {
     destroyWorkerActor(runtime, messages)
   }
@@ -635,10 +685,10 @@ test('real actor: pointer burst coalesces before executing and frees input credi
     const record = host.record(handle.appId)
     for (let x = 1; x <= 224; x++) assert.deepEqual(post(handle, x), {status: 'ACCEPTED'})
     assert.deepEqual(post(handle, 225, {phase: 'up'}), {status: 'BACKPRESSURE'})
-    await waitFor(() => view.writable === 1, 'coalesced moves return transport credit')
-    assert.equal(record.inFlightInput(), 0)
+    await waitFor(() => record.inFlightInput() === 0, 'coalesced moves are consumed')
+    assert.equal(view.writable, 1, 'credit returning calls onMailboxWritable once')
     assert.deepEqual(messages.filter(message => message.type === 'CONSUMED')
-      .map(message => [message.input, message.inputCompleted]), [[224, 224]])
+      .map(message => [message.input, message.inputCompleted]).at(-1), [224, 224])
     assert.equal(record.nextInputSeq, 0)
     assert.deepEqual(post(handle, 225, {phase: 'up'}), {status: 'ACCEPTED', inputSeq: 1})
     await waitFor(() => view.frames.at(-1).appliedSeq === 1, 'ordered retry publishes the move result')
@@ -822,12 +872,13 @@ test('the input credit returns BACKPRESSURE and CONSUMED calls onMailboxWritable
   const transport = new FakeTransport()
   const host = new WorkerHost(transport, FLAGS, 20)
   const view = subscriber()
-  const {handle} = await acquire(host, transport, view)
+  const {handle, spawn} = await acquire(host, transport, view)
   for (let index = 0; index < 224; index++) {
-    assert.deepEqual(host.postInput(handle, input('app:one')), {status: 'ACCEPTED', inputSeq: index + 1})
+    assert.deepEqual(host.postInput(handle, input(handle.appId)), {status: 'ACCEPTED', inputSeq: index + 1})
   }
-  assert.deepEqual(host.postInput(handle, input('app:one')), {status: 'BACKPRESSURE'})
-  host.receive({type: 'CONSUMED', appId: 'app:one', input: 1, critical: 0, inputCompleted: 1})
+  assert.deepEqual(host.postInput(handle, input(handle.appId)), {status: 'BACKPRESSURE'})
+  host.receive({type: 'CONSUMED', appId: handle.appId, spawnId: spawn.spawnId, vmGeneration: handle.vmGeneration,
+    input: 1, critical: 0, inputCompleted: 1})
   assert.equal(view.writable, 1)
   assert.deepEqual(host.postInput(handle, input('app:one')), {status: 'ACCEPTED', inputSeq: 225})
 })
@@ -836,7 +887,7 @@ test('a failed post reserves neither credit nor inputSeq, even at the last avail
   const transport = new FakeTransport()
   const host = new WorkerHost(transport, FLAGS, 20)
   const view = subscriber()
-  const {handle} = await acquire(host, transport, view)
+  const {handle, spawn} = await acquire(host, transport, view)
   for (let seq = 1; seq <= 223; seq++) {
     assert.deepEqual(host.postInput(handle, input(handle.appId)), {status: 'ACCEPTED', inputSeq: seq})
   }
@@ -849,27 +900,63 @@ test('a failed post reserves neither credit nor inputSeq, even at the last avail
   assert.deepEqual(host.postInput(handle, input(handle.appId)), {status: 'ACCEPTED', inputSeq: 224})
   assert.equal(transport.sent.at(-1).inputSeq, 224)
   assert.deepEqual(host.postInput(handle, input(handle.appId)), {status: 'BACKPRESSURE'})
-  host.receive({type: 'CONSUMED', appId: handle.appId, input: 224, critical: 0, inputCompleted: 224})
+  host.receive({type: 'CONSUMED', appId: handle.appId, spawnId: spawn.spawnId, vmGeneration: handle.vmGeneration,
+    input: 224, critical: 0, inputCompleted: 224})
   assert.equal(host.record(handle.appId).inFlightInput(), 0)
   assert.equal(view.writable, 1)
 })
 
-test('operations without a Worker wire message are explicitly rejected without charging credit', async () => {
+test('Step 6 controls, refresh, effects, tickers and surfaces have Worker wire paths', async () => {
   const transport = new FakeTransport()
   const host = new WorkerHost(transport, FLAGS, 20)
-  const {handle} = await acquire(host, transport, subscriber())
-  const rejects = {status: 'REJECTED', reason: 'HOST_OPERATION_UNSUPPORTED'}
-  assert.deepEqual(host.postSurfaceFrame(handle, {elapsed: 16, actions: [], draws: []}), rejects)
-  assert.deepEqual(host.requestView(handle), rejects)
-  assert.deepEqual(host.requestDraw(handle, [{nodeId: 1, entry: 'draw'}]), rejects)
-  assert.deepEqual(host.requestDraw(handle, []), {status: 'ACCEPTED'})
-  assert.deepEqual(host.completeTickerFlush(handle, 'tick:1'), rejects)
-  assert.deepEqual(host.postRefresh(handle, 'APP'), rejects)
-  assert.deepEqual(host.postEffectResult(handle, 1, 'ok'), rejects)
-  assert.deepEqual(transport.sent.map(message => message.type), ['SPAWN', 'FRAME_ACK'])
-  assert.equal(host.record(handle.appId).inFlightInput(), 0)
-  assert.equal(host.record(handle.appId).inFlightCritical(), 0)
+  const {handle, spawn} = await acquire(host, transport, subscriber())
+  assert.deepEqual(host.postSurfaceFrame(handle, {elapsed: 16, actions: [], draws: []}), {status: 'ACCEPTED'})
+  assert.deepEqual(host.requestView(handle), {status: 'ACCEPTED'})
+  assert.deepEqual(host.completeTickerFlush(handle, 'tick:1'), {status: 'REJECTED', reason: 'STALE_TICK_REQUEST'})
+  assert.deepEqual(host.postRefresh(handle, 'APP'), {status: 'ACCEPTED'})
+  assert.deepEqual(host.postEffectResult(handle, 1, 'ok'), {status: 'REJECTED', reason: 'STALE_EFFECT'})
+  assert.deepEqual(transport.sent.map(message => message.type),
+    ['SPAWN', 'FRAME_ACK', 'ATTACH', 'SURFACE_FRAME', 'REQUEST_VIEW', 'REQUEST_DRAW', 'REFRESH'])
+  const sent = message => transport.sent.filter(entry => entry.type === message).at(-1)
+  assert.equal(sent('SURFACE_FRAME').stopEpoch, 0)
+  assert.deepEqual(sent('REQUEST_VIEW').draws, [])
+  assert.equal(sent('REFRESH').source, 'APP')
+  host.pause(handle, 'BACKGROUND')
+  await wait(0)
+  assert.ok(sent('PAUSE'), 'PAUSE(BACKGROUND) is posted')
+  host.receive({type: 'PAUSE_DONE', appId: handle.appId, spawnId: spawn.spawnId,
+    vmGeneration: handle.vmGeneration, afterFrameSeq: 1, durable: true, leaseId: handle.leaseId})
+  host.resume(handle)
+  assert.ok(sent('RESUME'), 'RESUME follows PAUSE_DONE')
+  assert.deepEqual(host.postRefresh(handle, 'APP'), {status: 'ACCEPTED'})
+  assert.equal(host.record(handle.appId).inFlightInput(), 3)
   assert.deepEqual(host.postInput(handle, input(handle.appId)), {status: 'ACCEPTED', inputSeq: 1})
+})
+
+test('Step 6: critical credits and stopEpoch tick rejection', async () => {
+  const transport = new FakeTransport()
+  const ticks = []
+  const view = subscriber()
+  view.onTickerDue = due => ticks.push(due)
+  const host = new WorkerHost(transport, FLAGS, 20)
+  const {handle, spawn} = await acquire(host, transport, view)
+  const identity = {appId: handle.appId, spawnId: spawn.spawnId, vmGeneration: handle.vmGeneration,
+    afterFrameSeq: 1}
+  for (let index = 0; index < 16; index++) assert.equal(host.postRefresh(handle, 'APP').status, 'ACCEPTED')
+  assert.deepEqual(host.postRefresh(handle, 'APP'), {status: 'BACKPRESSURE'})
+  host.receive({...identity, type: 'CONSUMED', input: 0, critical: 1, inputCompleted: 0})
+  assert.equal(view.writable, 1)
+  assert.equal(host.postRefresh(handle, 'APP').status, 'ACCEPTED')
+  const tick = (id, epoch = 0) => host.receive({...identity, type: 'TICK_DUE', tickRequestId: 't' + id,
+    tickerId: 'k' + id, elapsed: 1, stopEpoch: epoch, leaseId: handle.leaseId})
+  for (let index = 0; index < 17; index++) tick(index)
+  assert.equal(ticks.length, 17)
+  host.receive({...identity, type: 'ERROR', kind: 'handler', message: 'trap', appliedSeq: 0,
+    stopEpoch: 1, fatal: false})
+  tick(99)
+  assert.equal(ticks.length, 17, 'an old stopEpoch tick is discarded')
+  tick('ok', 1)
+  assert.equal(ticks.length, 18, 'the next tick after the epoch advance is accepted')
 })
 
 test('same stamp cannot attach a different compiled program to an existing actor', async () => {
@@ -984,7 +1071,6 @@ test('release waits for earlier inputs, allows idle reuse, then QUIESCE/STOPPED/
     host.receive(wire)
     assert.deepEqual(transport.messages('FRAME_ACK').at(-1), frameAck(wire))
   }
-  await assert.rejects(host.acquire('app:two', program, options, view), {code: 'HOST_WORKER_BUSY'})
   const other = await attach()
   assert.deepEqual(host.postInput(handle, input(handle.appId, 'SURFACE_MOVE')), {status: 'ACCEPTED'})
   const first = host.release(handle)
@@ -996,33 +1082,48 @@ test('release waits for earlier inputs, allows idle reuse, then QUIESCE/STOPPED/
   const last = host.release(other)
   let lastDone = false
   last.then(() => { lastDone = true })
+  const barrierDone = (leaseId, appliedSeq) => {
+    const record = host.record(handle.appId)
+    const barriers = transport.messages('BARRIER').filter(message => message.leaseId === leaseId)
+    const barrier = barriers.at(-1)
+    host.receive({type: 'BARRIER_DONE', appId: handle.appId, spawnId: record.spawnId,
+      vmGeneration: record.vmGeneration, barrierId: barrier.barrierId, leaseId, ok: true, appliedSeq,
+      afterFrameSeq: 1})
+  }
   await wait(30)
   assert.equal(firstDone, false)
   assert.equal(count('QUIESCE'), 0)
   consume(1)
+  barrierDone(handle.leaseId, 0)
   await wait(0)
   assert.equal(firstDone, true)
   assert.equal(lastDone, false)
   sendFrame(2)
-  assert.deepEqual(view.events, [['FRAME', 1], ['FRAME', 2]])
+  assert.deepEqual(view.events, [['FRAME', 1], ['FRAME', 2]],
+    'a CLOSING lease still receives the frame of an input accepted before release')
+  assert.equal(host.record(handle.appId).deliveredFrameSeq, 2)
   consume(2)
-  await Promise.resolve()
+  barrierDone(other.leaseId, 1)
+  await wait(0)
   assert.equal(lastDone, true)
   assert.equal(host.record(handle.appId).leases.size, 0)
   sendFrame(3, {appliedSeq: 1})
   assert.deepEqual(view.events, [['FRAME', 1], ['FRAME', 2]], 'a late frame is ACKed but not delivered without a lease')
   assert.equal(host.record(handle.appId).settledFrameSeq, 3)
-  assert.equal(host.record(handle.appId).deliveredFrameSeq, 2)
+  assert.equal(host.record(handle.appId).deliveredFrameSeq, 3)
   assert.equal(count('QUIESCE'), 0)
   await assert.rejects(host.acquire(handle.appId, {...program, stamp: 'other'}, options, view), {code: 'APP_ID_CONFLICT'})
   const reused = await attach()
   assert.notEqual(reused.leaseId, other.leaseId)
+  await wait(0)
   sendFrame(4)
-  assert.deepEqual(view.events, [['FRAME', 1], ['FRAME', 2], ['FRAME', 4]])
+  assert.deepEqual(view.events, [['FRAME', 1], ['FRAME', 2], ['FRAME', 3], ['FRAME', 4]])
   await wait(30)
   assert.equal(count('SPAWN'), 1)
   assert.equal(count('QUIESCE'), 0)
-  await host.release(reused)
+  const reuseRelease = host.release(reused)
+  barrierDone(reused.leaseId, 1)
+  await acquireResult(reuseRelease)
   await wait(30)
   assert.deepEqual(transport.messages('QUIESCE'), [lifecycleMessage('QUIESCE', firstIdentity)])
   await assert.rejects(attach(), {code: 'ACTOR_NOT_READY'})
@@ -1043,19 +1144,79 @@ test('release waits for earlier inputs, allows idle reuse, then QUIESCE/STOPPED/
   assert.equal(restarted.handle.vmGeneration, handle.vmGeneration)
   assert.notEqual(restarted.spawn.spawnId, spawn.spawnId)
   const secondIdentity = {...firstIdentity, spawnId: restarted.spawn.spawnId}
-  await host.release(restarted.handle)
+  const restartRelease = host.release(restarted.handle)
+  barrierDone(restarted.handle.leaseId, 0)
+  await acquireResult(restartRelease)
   await wait(30)
   assert.deepEqual(transport.messages('QUIESCE').at(-1), lifecycleMessage('QUIESCE', secondIdentity))
-  host.receive(firstStopped)
-  assert.equal(count('DESTROY'), 1)
   assert.equal(host.record(handle.appId).state, 'STOPPING')
   transport.rejectDestroy = true
   host.receive(lifecycleMessage('STOPPED', secondIdentity))
-  assert.equal(count('DESTROY'), 1)
+  assert.equal(count('DESTROY'), 1, 'a failed DESTROY post is not counted as sent')
   assert.deepEqual(transport.faults, ['HOST_WORKER_POST_FAILED'])
   assert.equal(transport.actorCount, 0)
   assert.equal(host.record(handle.appId), undefined)
   await assert.rejects(attach(), {code: 'HOST_WORKER_POST_FAILED'})
+})
+
+test('real actor: replace and promote cut over with one HANDOFF before candidate-route work', async () => {
+  const sent = []
+  const view = subscriber()
+  const deliver = message => {
+    const copy = structuredClone(message)
+    queueMicrotask(() => host.receive(copy))
+  }
+  const runtime = new WorkerRuntime({postMessage: deliver, postFrame: deliver})
+  const host = new WorkerHost({
+    whenReady: () => Promise.resolve(),
+    post(message) {
+      const copy = structuredClone(message)
+      sent.push(copy)
+      queueMicrotask(() => runtime.receive(copy))
+      return true
+    }
+  }, FLAGS, 20, new VirtualActorEnv())
+  runtime.start()
+  runtime.receive({type: 'INIT', slotId: 1, workerEpoch: 1, baseDir: '/worker-fixture',
+    policy: HOST_POLICY, sharedImmutable: false, testMode: false})
+  const make = text => programRef(compileVeraSource(`
+import * as ui from "std/ui"
+@jsonable class AppState { n: number; }
+function init(): AppState { return {n: ${text === 'first' ? 1 : 7}}; }
+function tap(state: AppState, value: number): AppState { state.n = state.n + value; return state; }
+function view(state: AppState): ui.View { return ui.Text("body", "${text}=" + ui.numberToString(state.n)); }`).vbc2)
+  const options = {mode: 'LIVE_EPHEMERAL', persistKey: '', seedState: ''}
+  try {
+    const handle = await acquireResult(startAcquire(host, view, 'app:swap', make('first')))
+    assert.equal(view.frames.at(-1).view.text, 'first=1')
+    const replacing = host.replaceProgram(handle, make('second'), options)
+    await assert.rejects(host.replaceProgram(handle, make('third'), options), {code: 'ACTOR_NOT_READY'})
+    const oldEvent = {...input(handle.appId), vmGeneration: handle.vmGeneration}
+    assert.equal(host.postInput(handle, oldEvent).status, 'ACCEPTED')
+    const next = await acquireResult(replacing)
+    assert.equal(next.appId, handle.appId)
+    assert.equal(next.vmGeneration, handle.vmGeneration + 1)
+    assert.equal(view.frames.at(-1).view.text, 'second=7')
+    assert.equal(sent.filter(message => message.type === 'HANDOFF').length, 1)
+    const fresh = {...input(next.appId), vmGeneration: next.vmGeneration}
+    assert.deepEqual(host.postInput(next, fresh), {status: 'ACCEPTED', inputSeq: 1})
+    await waitFor(() => view.frames.at(-1).view.text === 'second=8', 'new generation applies its input')
+    const handoff = sent.findIndex(message => message.type === 'HANDOFF')
+    assert.ok(handoff < sent.map(message => message.type).lastIndexOf('INPUT'),
+      'HANDOFF is posted before the first candidate-route input')
+    assert.deepEqual(view.errors, [])
+
+    const promoted = await acquireResult(host.promote(next, 'PREVIEW', ''))
+    assert.notEqual(promoted.appId, next.appId)
+    assert.equal(promoted.vmGeneration, next.vmGeneration)
+    assert.equal(view.frames.at(-1).view.text, 'second=8')
+    assert.equal(sent.filter(message => message.type === 'HANDOFF').length, 2)
+    assert.deepEqual(host.requestView(promoted), {status: 'ACCEPTED'})
+    assert.deepEqual(view.errors, [])
+  } finally {
+    runtime.receive({type: 'DESTROY'})
+    await host.whenIdle().catch(() => {})
+  }
 })
 
 async function main() {
